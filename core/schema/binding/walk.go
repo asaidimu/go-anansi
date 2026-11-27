@@ -79,6 +79,15 @@ func WalkStructFields(s any, partial bool) ([]FieldValue, error) {
 	return out, nil
 }
 
+// NormalizeValue converts an arbitrary Go value into the document form the
+// struct walker produces: scalars pass through, pointers unwrap, nested structs
+// become maps, and slices/maps convert element-wise. It is the exported entry
+// point for consumers that need the walker's value semantics without walking a
+// whole struct (e.g. the schema-driven JSON plan's dynamic-value nodes).
+func NormalizeValue(v any) (any, error) {
+	return convertWalkValue(v)
+}
+
 // convertWalkValue normalizes a struct field value into its document form:
 // scalars and times pass through, pointers unwrap, nested structs become
 // maps, and slices/maps convert element-wise.

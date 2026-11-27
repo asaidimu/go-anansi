@@ -1,17 +1,21 @@
 // Package json implements the schema-driven JSON codec over
-// *container.DataContainer typed slots, plus a typed-struct facade. Marshal
-// and Unmarshal accept either data structure:
+// *container.DataContainer typed slots and anansi-tagged structs. Marshal and
+// Unmarshal accept either data structure:
 //
 //   - a *container.DataContainer stamped with a schema ref encodes and decodes
 //     its typed slots directly (no intermediate maps, keys ordered by field
 //     name);
-//   - an anansi-tagged struct derives and caches a compiled schema per Go
-//     type. A compiled per-type plan (plan.go) gives the struct path a direct
-//     struct↔JSON path — no per-call reflection, boxing, or container traffic —
-//     for the shapes it can model exactly. Types the plan refuses (time.Time
-//     fields, maps, pointer fields, system-model embeds, …) fall back to the
-//     container path, which remains authoritative; the two paths are pinned
-//     byte-identical by the differential tests.
+//   - an anansi-tagged struct derives and caches a compiled schema and a
+//     per-type plan (plan.go) on first use. The plan is the struct path's only
+//     implementation: it encodes and decodes fields directly, with no
+//     per-call reflection, boxing, container traffic, or whole-object fallback.
+//
+// Shapes the container path rejects at a particular field (time.Time on write,
+// []byte on write, unsupported numeric widths on write, non-string map keys on
+// read, …) compile with an error attached to that field's plan node, so they
+// fail only when the value is actually encountered. Genuine compilation
+// failures (invalid schema shapes, excessive nesting, …) are returned to the
+// caller.
 //
 // The struct path is document-free: a binding.Pool compiles the schema without
 // the document model's _id_/_metadata_ enrichment, so output carries no
@@ -19,39 +23,30 @@
 package json
 
 import (
-	"context"
 	"fmt"
 	"reflect"
 
 	"github.com/asaidimu/go-anansi/v8/core/container"
 	"github.com/asaidimu/go-anansi/v8/core/schema"
-	"github.com/asaidimu/go-anansi/v8/core/schema/binding"
 )
 
-// Marshal serializes v to schema-driven JSON. v is any data structure:
-//
-//   - a *container.DataContainer stamped with a schema ref (by a schema-bound
-//     pool) serializes its typed slots directly; a root container emits the
-//     whole object, a view emits the subtree at its path, and a nested child
-//     emits its local fields;
-//   - an anansi-tagged struct (or pointer to one) derives its schema from the
-//     Go type on first use and caches it for the process lifetime. Shapes
-//     covered by the compiled type plan encode without touching the container
-//     path; everything else falls back to it with identical output.
+// Marshal serializes v to schema-driven JSON. v is either a
+// *container.DataContainer stamped with a schema ref or an anansi-tagged struct
+// (or pointer to one). Structs encode through their cached type plan, which is
+// byte-identical to the container serializer.
 func Marshal(v any) ([]byte, error) {
 	if c, ok := v.(*container.DataContainer); ok {
 		return marshalContainer(c)
 	}
-	t := reflect.TypeOf(v)
-	for t != nil && t.Kind() == reflect.Pointer {
-		t = t.Elem()
+	t := structTypeOf(v)
+	if t == nil {
+		return nil, fmt.Errorf("json: value must be a struct or *container.DataContainer, got %T", v)
 	}
-	if t != nil && t.Kind() == reflect.Struct {
-		if e := planFor(t); e.err == nil {
-			return encodeWithPlan(e.root, v)
-		}
+	e := planFor(t)
+	if e.err != nil {
+		return nil, e.err
 	}
-	return marshalLegacy(v)
+	return encodeWithPlan(e.root, v)
 }
 
 // MarshalAppend appends the JSON encoding of v to dst and returns the
@@ -63,9 +58,8 @@ func Marshal(v any) ([]byte, error) {
 // garbage by contract since the caller owns it).
 //
 // The returned slice may share dst's array and is only valid until dst is
-// reused; copy it if the bytes must outlive the next call. Types the plan
-// refuses fall back to the container path with identical output. On error,
-// dst is returned unchanged.
+// reused; copy it if the bytes must outlive the next call. On error, dst is
+// returned unchanged.
 func MarshalAppend(dst []byte, v any) ([]byte, error) {
 	if c, ok := v.(*container.DataContainer); ok {
 		out, err := marshalContainer(c)
@@ -74,31 +68,22 @@ func MarshalAppend(dst []byte, v any) ([]byte, error) {
 		}
 		return append(dst, out...), nil
 	}
-	t := reflect.TypeOf(v)
-	for t != nil && t.Kind() == reflect.Pointer {
-		t = t.Elem()
+	t := structTypeOf(v)
+	if t == nil {
+		return dst, fmt.Errorf("json: value must be a struct or *container.DataContainer, got %T", v)
 	}
-	if t != nil && t.Kind() == reflect.Struct {
-		if e := planFor(t); e.err == nil {
-			return marshalAppendPlan(dst, e.root, v)
-		}
+	e := planFor(t)
+	if e.err != nil {
+		return dst, e.err
 	}
-	out, err := marshalLegacy(v)
-	if err != nil {
-		return dst, err
-	}
-	return append(dst, out...), nil
+	return marshalAppendPlan(dst, e.root, v)
 }
 
-// Unmarshal parses schema-driven JSON into v. v is any data structure:
-//
-//   - a *container.DataContainer stamped with a schema ref decodes into its
-//     typed slots (a root container validates required fields; a nested child
-//     decodes its local fields);
-//   - a non-nil pointer to an anansi-tagged struct whose shape matches the
-//     schema Marshal derived. Fields absent from the payload keep their zero
-//     values. Decoding never aliases the input buffer: strings are built as
-//     fresh copies on both paths.
+// Unmarshal parses schema-driven JSON into v. v is either a
+// *container.DataContainer stamped with a schema ref or a non-nil pointer to
+// an anansi-tagged struct. Structs decode through their cached type plan.
+// Fields absent from the payload keep their zero values. Decoding never aliases
+// the input buffer: strings are fresh copies on both paths.
 func Unmarshal(data []byte, v any) error {
 	if c, ok := v.(*container.DataContainer); ok {
 		return unmarshalContainer(data, c)
@@ -107,10 +92,24 @@ func Unmarshal(data []byte, v any) error {
 	if rv.Kind() != reflect.Pointer || rv.IsNil() || rv.Elem().Kind() != reflect.Struct {
 		return fmt.Errorf("json: unmarshal target must be a non-nil pointer to struct or *container.DataContainer, got %T", v)
 	}
-	if e, err := planForDecode(rv.Elem().Type()); err == nil {
-		return decodeWithPlan(e.root, data, v)
+	e, err := planForDecode(rv.Elem().Type())
+	if err != nil {
+		return err
 	}
-	return unmarshalLegacy(data, v)
+	return decodeWithPlan(e.root, data, v)
+}
+
+// structTypeOf resolves a struct value or pointer-to-struct to its struct type.
+// It returns nil for every other shape (including nil interfaces).
+func structTypeOf(v any) reflect.Type {
+	t := reflect.TypeOf(v)
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil || t.Kind() != reflect.Struct {
+		return nil
+	}
+	return t
 }
 
 // containerRef returns the immutable schema context attached to c.
@@ -161,49 +160,4 @@ func unmarshalContainer(data []byte, c *container.DataContainer) error {
 	default:
 		return decodeContainerAt(r.CS, data, c, r.Slot, r.Path, r.Containers)
 	}
-}
-
-// ----------------------------------------------------------------------------
-// Legacy container path (semantic reference and fallback)
-// ----------------------------------------------------------------------------
-
-func marshalLegacy(v any) ([]byte, error) {
-	pool, err := poolFor(v)
-	if err != nil {
-		return nil, err
-	}
-	c := pool.Acquire()
-	defer pool.Release(c)
-	if err := pool.Populate(c, v); err != nil {
-		return nil, err
-	}
-	return SerializeJSON(pool.CS, c)
-}
-
-func unmarshalLegacy(data []byte, v any) error {
-	rv := reflect.ValueOf(v)
-	if rv.Kind() != reflect.Pointer || rv.IsNil() || rv.Elem().Kind() != reflect.Struct {
-		return fmt.Errorf("json: unmarshal target must be a non-nil pointer to struct, got %T", v)
-	}
-	pool, err := poolFor(v)
-	if err != nil {
-		return err
-	}
-	c := pool.Acquire()
-	defer pool.Release(c)
-	if err := DecodeJSONInto(pool.CS, data, c, pool.Containers); err != nil {
-		return err
-	}
-	return pool.Bind(c, v, context.Background())
-}
-
-func poolFor(v any) (*binding.Pool, error) {
-	t := reflect.TypeOf(v)
-	for t != nil && t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	if t == nil || t.Kind() != reflect.Struct {
-		return nil, fmt.Errorf("json: value must be a struct, got %T", v)
-	}
-	return binding.PoolForType(t)
 }

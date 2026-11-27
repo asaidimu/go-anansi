@@ -3,13 +3,17 @@ package json
 import (
 	"bytes"
 	"encoding/base64"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"reflect"
+	"sort"
 	"strconv"
 	"sync"
 	"unsafe"
+
+	"github.com/asaidimu/go-anansi/v8/core/schema/binding"
 )
 
 // ============================================================================
@@ -18,8 +22,9 @@ import (
 //
 // Encodes a struct directly into a byte buffer through its compiled plan: no
 // per-call reflection, no boxing into container slots, no intermediate maps,
-// no sort. Writers reproduce core/encoding/json's byte-exact output
-// (HTML-escaped strings, whole-value float formatting, base64 bytes).
+// no sort. Writers reproduce the container serializer's byte-exact output
+// (HTML-escaped strings, whole-value float formatting, base64 bytes, sorted
+// map keys).
 
 const maxPooledEncodeBuffer = 64 * 1024
 
@@ -66,8 +71,8 @@ func encodeWithPlan(root *objPlan, v any) ([]byte, error) {
 	rv, err := planValue(v)
 	if err != nil {
 		if err == errNilValue {
-			// The legacy path walks zero fields of a nil pointer and emits an
-			// empty document.
+			// A nil struct pointer has no fields to walk and emits an empty
+			// document.
 			return []byte("{}"), nil
 		}
 		return nil, err
@@ -112,100 +117,135 @@ func marshalAppendPlan(dst []byte, root *objPlan, v any) ([]byte, error) {
 	return out, nil
 }
 
+// encodeFieldPtr resolves the effective value pointer for a field: the last
+// non-omitted duplicate binding, or none. Synthetic dotted-path nodes map
+// straight onto the containing struct and never carry bindings of their own.
+func encodeFieldPtr(n *fieldNode, base unsafe.Pointer) (unsafe.Pointer, bool) {
+	if n.synthetic {
+		return base, true
+	}
+	chosen := -1
+	for i := range n.binds {
+		b := &n.binds[i]
+		if b.omitEmpty && b.zeroFn(unsafe.Pointer(uintptr(base)+b.offset)) {
+			continue
+		}
+		chosen = i
+	}
+	if chosen < 0 {
+		return nil, false
+	}
+	return unsafe.Pointer(uintptr(base) + n.binds[chosen].offset), true
+}
+
 func encodeObject(p *objPlan, dst []byte, base unsafe.Pointer) ([]byte, error) {
 	dst = append(dst, '{')
 	first := true
 	for i := range p.fields {
 		n := &p.fields[i]
-		fp := unsafe.Pointer(uintptr(base) + n.offset)
-
-		if n.omitEmpty && nodeIsZero(n, fp) {
+		fp, ok := encodeFieldPtr(n, base)
+		if !ok {
 			continue
 		}
 
-		// An object whose fields were all omitted emits nothing at all in the
-		// legacy path (no leaves land in the container); roll back the key.
-		objMark := -1
+		objMark := len(dst)
 		prevFirst := first
-		if n.kind == kObject {
-			objMark = len(dst)
-		}
-
 		if !first {
 			dst = append(dst, ',')
 		}
+		entryMark := len(dst)
 		first = false
 		dst = append(dst, n.keyLit...)
 
 		var err error
-		switch n.kind {
-		case kString:
-			dst = appendJSONString(dst, *(*string)(fp))
-		case kInt:
-			dst = appendInt(dst, intValue(fp, n.size))
-		case kUint:
-			dst = appendInt(dst, int64(uintValue(fp, n.size)))
-		case kFloat:
-			dst, err = appendFloat(dst, floatValue(fp, n.size))
-		case kBool:
-			if *(*bool)(fp) {
-				dst = append(dst, "true"...)
-			} else {
-				dst = append(dst, "false"...)
-			}
-		case kBytes:
-			dst = appendBase64(dst, *(*[]byte)(fp))
-		case kObject:
-			dst, err = encodeObject(n.child, dst, fp)
-			if err == nil && len(dst) == objMark+len(n.keyLit)+2 {
-				dst = dst[:objMark]
-				first = prevFirst
-			}
-		case kArrayObject:
-			dst, err = encodeArrayObject(n, dst, fp)
-		case kArrayString:
-			dst = encodeStringArray(n, dst, fp)
-		case kArrayInt:
-			dst = encodeIntArray(n, dst, fp)
-		case kArrayUint:
-			dst = encodeUintArray(n, dst, fp)
-		case kArrayFloat:
-			dst, err = encodeFloatArray(n, dst, fp)
-		case kArrayBool:
-			dst = encodeBoolArray(n, dst, fp)
-		default:
-			return nil, errRefused
-		}
+		dst, err = encodeValue(&n.valuePlan, dst, fp)
 		if err != nil {
 			return nil, err
+		}
+
+		// A flattened object whose leaves were all omitted emits nothing at
+		// all in the container path (an empty map writes no entries); roll
+		// the key and separator back out.
+		if n.kind == kObject && len(dst) == entryMark+len(n.keyLit)+2 {
+			dst = dst[:objMark]
+			first = prevFirst
 		}
 	}
 	return append(dst, '}'), nil
 }
 
-// nodeIsZero mirrors the legacy walker's reflect.Value.IsZero omission for
-// omitempty fields.
-func nodeIsZero(n *fieldNode, fp unsafe.Pointer) bool {
+func encodeValue(n *valuePlan, dst []byte, fp unsafe.Pointer) ([]byte, error) {
 	switch n.kind {
 	case kString:
-		return len(*(*string)(fp)) == 0
+		return appendJSONString(dst, *(*string)(fp)), nil
 	case kInt:
-		return intValue(fp, n.size) == 0
-	case kUint:
-		return uintValue(fp, n.size) == 0
-	case kFloat:
-		return floatValue(fp, n.size) == 0
-	case kBool:
-		return !*(*bool)(fp)
-	case kBytes, kArrayString, kArrayInt, kArrayUint, kArrayFloat, kArrayBool, kArrayObject:
-		return *(*unsafe.Pointer)(fp) == nil
-	case kObject:
-		if n.zeroFn == nil {
-			return false
+		if n.encErr != nil {
+			return nil, n.encErr
 		}
-		return n.zeroFn(fp)
+		return appendInt(dst, intValue(fp, n.size)), nil
+	case kUint:
+		if n.encErr != nil {
+			return nil, n.encErr
+		}
+		return appendInt(dst, int64(uintValue(fp, n.size))), nil
+	case kFloat:
+		if n.encErr != nil {
+			return nil, n.encErr
+		}
+		return appendFloat(dst, floatValue(fp, n.size))
+	case kBool:
+		if *(*bool)(fp) {
+			return append(dst, "true"...), nil
+		}
+		return append(dst, "false"...), nil
+	case kBytes, kTime:
+		if n.encErr == nil {
+			return nil, fmt.Errorf("json: value of type %s cannot be encoded", n.typ)
+		}
+		return nil, n.encErr
+	case kObject:
+		return encodeObject(n.child, dst, fp)
+	case kPtr:
+		p := *(*unsafe.Pointer)(fp)
+		if p == nil {
+			switch n.elem.kind {
+			case kObject, kTime:
+				return nil, fmt.Errorf("binding: expected an object (map), got <nil>")
+			case kArrayObject, kArrayTime:
+				// A nil slice behind a pointer still materializes as an empty
+				// array through the array-of-object container slot.
+				return append(dst, '[', ']'), nil
+			default:
+				return append(dst, "null"...), nil
+			}
+		}
+		return encodeValue(n.elem, dst, p)
+	case kArrayObject:
+		return encodeArrayObject(n, dst, fp)
+	case kArrayTime:
+		return encodeArrayTime(n, dst, fp)
+	case kArrayString:
+		return encodeStringArray(n, dst, fp), nil
+	case kArrayInt:
+		return encodeIntArray(n, dst, fp)
+	case kArrayUint:
+		return encodeUintArray(n, dst, fp)
+	case kArrayFloat:
+		return encodeFloatArray(n, dst, fp)
+	case kArrayBool:
+		return encodeBoolArray(n, dst, fp)
+	case kGeometry:
+		return encodeGeometry(n, dst, fp)
+	case kRecord, kUnknown:
+		v := reflect.NewAt(n.typ, fp).Elem().Interface()
+		norm, err := binding.NormalizeValue(v)
+		if err != nil {
+			return nil, err
+		}
+		return appendAny(dst, norm)
+	default:
+		return nil, fmt.Errorf("json: unsupported plan kind %d", n.kind)
 	}
-	return false
 }
 
 func intValue(fp unsafe.Pointer, size uint8) int64 {
@@ -241,7 +281,16 @@ func floatValue(fp unsafe.Pointer, size uint8) float64 {
 	return *(*float64)(fp)
 }
 
-func encodeArrayObject(n *fieldNode, dst []byte, fp unsafe.Pointer) ([]byte, error) {
+// scalarKind returns the element kind of an array field, unwrapping pointer
+// elements (slices of pointers are coerced element-wise by the container).
+func scalarKind(n *valuePlan) reflect.Kind {
+	if n.elemPtr {
+		return n.elemType.Elem().Kind()
+	}
+	return n.elemType.Kind()
+}
+
+func encodeArrayObject(n *valuePlan, dst []byte, fp unsafe.Pointer) ([]byte, error) {
 	h := (*sliceHeader)(fp)
 	dst = append(dst, '[')
 	for i := 0; i < h.len; i++ {
@@ -249,6 +298,13 @@ func encodeArrayObject(n *fieldNode, dst []byte, fp unsafe.Pointer) ([]byte, err
 			dst = append(dst, ',')
 		}
 		ep := unsafe.Pointer(uintptr(h.data) + uintptr(i)*n.elemSize)
+		if n.elemPtr {
+			p := *(*unsafe.Pointer)(ep)
+			if p == nil {
+				return nil, fmt.Errorf("binding: array element %d is not an object (map), got <nil>", i)
+			}
+			ep = p
+		}
 		var err error
 		dst, err = encodeObject(n.child, dst, ep)
 		if err != nil {
@@ -258,20 +314,18 @@ func encodeArrayObject(n *fieldNode, dst []byte, fp unsafe.Pointer) ([]byte, err
 	return append(dst, ']'), nil
 }
 
-func encodeStringArray(n *fieldNode, dst []byte, fp unsafe.Pointer) []byte {
+// encodeArrayTime: the container path converts a time.Time element to its
+// concrete value and then rejects it as a non-map array element. An empty
+// array still serializes as [].
+func encodeArrayTime(n *valuePlan, dst []byte, fp unsafe.Pointer) ([]byte, error) {
 	h := (*sliceHeader)(fp)
-	dst = append(dst, '[')
-	for i := 0; i < h.len; i++ {
-		if i > 0 {
-			dst = append(dst, ',')
-		}
-		s := *(*string)(unsafe.Pointer(uintptr(h.data) + uintptr(i)*n.elemSize))
-		dst = appendJSONString(dst, s)
+	if h.len == 0 {
+		return append(dst, '[', ']'), nil
 	}
-	return append(dst, ']')
+	return nil, fmt.Errorf("binding: array element 0 is not an object (map), got time.Time")
 }
 
-func encodeIntArray(n *fieldNode, dst []byte, fp unsafe.Pointer) []byte {
+func encodeStringArray(n *valuePlan, dst []byte, fp unsafe.Pointer) []byte {
 	h := (*sliceHeader)(fp)
 	dst = append(dst, '[')
 	for i := 0; i < h.len; i++ {
@@ -279,32 +333,88 @@ func encodeIntArray(n *fieldNode, dst []byte, fp unsafe.Pointer) []byte {
 			dst = append(dst, ',')
 		}
 		ep := unsafe.Pointer(uintptr(h.data) + uintptr(i)*n.elemSize)
+		if n.elemPtr {
+			p := *(*unsafe.Pointer)(ep)
+			if p == nil {
+				// The walker turns a nil *string element into nil, which the
+				// string coercion renders with %v.
+				dst = appendJSONString(dst, "<nil>")
+				continue
+			}
+			ep = p
+		}
+		dst = appendJSONString(dst, *(*string)(ep))
+	}
+	return append(dst, ']')
+}
+
+func encodeIntArray(n *valuePlan, dst []byte, fp unsafe.Pointer) ([]byte, error) {
+	h := (*sliceHeader)(fp)
+	dst = append(dst, '[')
+	if h.len > 0 {
+		kind := scalarKind(n)
+		if kind != reflect.Int && kind != reflect.Int32 && kind != reflect.Int64 {
+			return nil, fmt.Errorf("binding: expected integer, got %s", kind)
+		}
+	}
+	for i := 0; i < h.len; i++ {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		ep := unsafe.Pointer(uintptr(h.data) + uintptr(i)*n.elemSize)
+		if n.elemPtr {
+			p := *(*unsafe.Pointer)(ep)
+			if p == nil {
+				return nil, fmt.Errorf("binding: expected integer, got <nil>")
+			}
+			ep = p
+		}
 		dst = appendInt(dst, intValue(ep, n.size))
 	}
-	return append(dst, ']')
+	return append(dst, ']'), nil
 }
 
-func encodeUintArray(n *fieldNode, dst []byte, fp unsafe.Pointer) []byte {
+func encodeUintArray(n *valuePlan, dst []byte, fp unsafe.Pointer) ([]byte, error) {
 	h := (*sliceHeader)(fp)
 	dst = append(dst, '[')
+	if h.len > 0 && scalarKind(n) != reflect.Uint64 {
+		return nil, fmt.Errorf("binding: expected integer, got %s", scalarKind(n))
+	}
 	for i := 0; i < h.len; i++ {
 		if i > 0 {
 			dst = append(dst, ',')
 		}
 		ep := unsafe.Pointer(uintptr(h.data) + uintptr(i)*n.elemSize)
+		if n.elemPtr {
+			p := *(*unsafe.Pointer)(ep)
+			if p == nil {
+				return nil, fmt.Errorf("binding: expected integer, got <nil>")
+			}
+			ep = p
+		}
 		dst = appendInt(dst, int64(uintValue(ep, n.size)))
 	}
-	return append(dst, ']')
+	return append(dst, ']'), nil
 }
 
-func encodeFloatArray(n *fieldNode, dst []byte, fp unsafe.Pointer) ([]byte, error) {
+func encodeFloatArray(n *valuePlan, dst []byte, fp unsafe.Pointer) ([]byte, error) {
 	h := (*sliceHeader)(fp)
 	dst = append(dst, '[')
+	if h.len > 0 && scalarKind(n) != reflect.Float64 {
+		return nil, fmt.Errorf("binding: expected number, got %s", scalarKind(n))
+	}
 	for i := 0; i < h.len; i++ {
 		if i > 0 {
 			dst = append(dst, ',')
 		}
 		ep := unsafe.Pointer(uintptr(h.data) + uintptr(i)*n.elemSize)
+		if n.elemPtr {
+			p := *(*unsafe.Pointer)(ep)
+			if p == nil {
+				return nil, fmt.Errorf("binding: expected number, got <nil>")
+			}
+			ep = p
+		}
 		var err error
 		dst, err = appendFloat(dst, floatValue(ep, n.size))
 		if err != nil {
@@ -314,23 +424,128 @@ func encodeFloatArray(n *fieldNode, dst []byte, fp unsafe.Pointer) ([]byte, erro
 	return append(dst, ']'), nil
 }
 
-func encodeBoolArray(n *fieldNode, dst []byte, fp unsafe.Pointer) []byte {
+func encodeBoolArray(n *valuePlan, dst []byte, fp unsafe.Pointer) ([]byte, error) {
+	kind := scalarKind(n)
+	if kind != reflect.Bool {
+		return nil, fmt.Errorf("binding: expected boolean, got %s", kind)
+	}
 	h := (*sliceHeader)(fp)
 	dst = append(dst, '[')
 	for i := 0; i < h.len; i++ {
 		if i > 0 {
 			dst = append(dst, ',')
 		}
-		if *(*bool)(unsafe.Pointer(uintptr(h.data) + uintptr(i)*n.elemSize)) {
+		ep := unsafe.Pointer(uintptr(h.data) + uintptr(i)*n.elemSize)
+		if n.elemPtr {
+			p := *(*unsafe.Pointer)(ep)
+			if p == nil {
+				return nil, fmt.Errorf("binding: expected boolean, got <nil>")
+			}
+			ep = p
+		}
+		if *(*bool)(ep) {
 			dst = append(dst, "true"...)
 		} else {
 			dst = append(dst, "false"...)
 		}
 	}
-	return append(dst, ']')
+	return append(dst, ']'), nil
 }
 
-// appendJSONString escapes exactly like core/encoding/json's writeString:
+// encodeGeometry writes [][]float64. A nil or empty slice writes []; float32
+// coordinates are rejected (the container's float coercion does not accept
+// float32) only when a coordinate is actually present.
+func encodeGeometry(n *valuePlan, dst []byte, fp unsafe.Pointer) ([]byte, error) {
+	h := (*sliceHeader)(fp)
+	dst = append(dst, '[')
+	for i := 0; i < h.len; i++ {
+		if n.size == 4 {
+			return nil, fmt.Errorf("binding: expected number, got float32")
+		}
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		ring := (*sliceHeader)(unsafe.Pointer(uintptr(h.data) + uintptr(i)*n.elemSize))
+		dst = append(dst, '[')
+		for j := 0; j < ring.len; j++ {
+			if j > 0 {
+				dst = append(dst, ',')
+			}
+			f := *(*float64)(unsafe.Pointer(uintptr(ring.data) + uintptr(j)*8))
+			var err error
+			dst, err = appendFloat(dst, f)
+			if err != nil {
+				return nil, err
+			}
+		}
+		dst = append(dst, ']')
+	}
+	return append(dst, ']'), nil
+}
+
+// appendAny mirrors the container serializer's writeAny byte for byte: maps
+// sort their keys, typed floats use the same whole-value formatting, and
+// values outside the dynamic vocabulary fall through to encoding/json.
+func appendAny(dst []byte, v any) ([]byte, error) {
+	switch t := v.(type) {
+	case nil:
+		return append(dst, "null"...), nil
+	case bool:
+		if t {
+			return append(dst, "true"...), nil
+		}
+		return append(dst, "false"...), nil
+	case string:
+		return appendJSONString(dst, t), nil
+	case int64:
+		return appendInt(dst, t), nil
+	case float64:
+		return appendFloat(dst, t)
+	case []byte:
+		return appendBase64(dst, t), nil
+	case []any:
+		dst = append(dst, '[')
+		for i, e := range t {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			var err error
+			dst, err = appendAny(dst, e)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return append(dst, ']'), nil
+	case map[string]any:
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		dst = append(dst, '{')
+		for i, k := range keys {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = appendJSONString(dst, k)
+			dst = append(dst, ':')
+			var err error
+			dst, err = appendAny(dst, t[k])
+			if err != nil {
+				return nil, err
+			}
+		}
+		return append(dst, '}'), nil
+	default:
+		enc, err := stdjson.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		return append(dst, enc...), nil
+	}
+}
+
+// appendJSONString escapes exactly like the container serializer's writeString:
 // quotes, backslash, control bytes, and the HTML-sensitive <, >, &.
 func appendJSONString(dst []byte, s string) []byte {
 	for i := 0; i < len(s); i++ {
@@ -347,7 +562,7 @@ func appendJSONString(dst []byte, s string) []byte {
 func appendEscapedString(dst []byte, s string, first int) []byte {
 	dst = append(dst, '"')
 	dst = appendEscaped(dst, s[:first])
-	dst = appendUnescapedTail(dst, s[first:])
+	dst = appendEscaped(dst, s[first:])
 	return append(dst, '"')
 }
 
@@ -385,10 +600,6 @@ func appendEscaped(dst []byte, s string) []byte {
 		start = i + 1
 	}
 	return append(dst, s[start:]...)
-}
-
-func appendUnescapedTail(dst []byte, s string) []byte {
-	return appendEscaped(dst, s)
 }
 
 func appendInt(dst []byte, v int64) []byte {

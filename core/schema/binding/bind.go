@@ -109,6 +109,15 @@ func Bind(src Source, target any, ctx context.Context, tag string) error {
 
 var bindTimeType = reflect.TypeFor[time.Time]()
 
+// SetFieldValue writes value into field using the binder's coercion rules:
+// direct assignment when assignable, primitive coercion for scalars, time
+// coercion, nested struct binding from maps, and recursive slice/map/pointer
+// handling. It is the exported entry point for consumers that materialize a
+// single dynamic value into a Go field without a schema source.
+func SetFieldValue(field reflect.Value, value any) error {
+	return setBindField(field, value, context.Background(), "")
+}
+
 // setBindField assigns value into field, coercing when necessary. Direct
 // assignment when assignable, primitive coercion for scalars, time coercion,
 // nested struct binding from maps, and recursive slice/map/pointer handling.

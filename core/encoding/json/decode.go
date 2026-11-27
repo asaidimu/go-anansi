@@ -3,6 +3,7 @@ package json
 import (
 	"encoding/base64"
 	"fmt"
+	"math"
 	"math/bits"
 	"reflect"
 	"strconv"
@@ -10,6 +11,8 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
+
+	"github.com/asaidimu/go-anansi/v8/core/schema/binding"
 )
 
 // ============================================================================
@@ -17,12 +20,18 @@ import (
 // ============================================================================
 //
 // Parses schema-driven JSON straight into the struct's fields through the
-// compiled plan. Decisions mirror core/encoding/json's decoder: unknown keys
-// are skipped, null leaves a field untouched, integers reject fractional or
+// compiled plan. Decisions mirror the container decoder: unknown keys are
+// skipped, null leaves a field untouched, integers reject fractional or
 // exponent forms, type mismatches error, and missing schema-required fields
 // error. Decoded strings are fresh copies — they never alias the input — but
 // repeated values are served from the parser's intern cache, so the copies
 // are paid once per distinct value rather than once per occurrence.
+//
+// Every decode reports whether a value was actually stored ("present"). The
+// container binder allocates pointer fields only when their slot holds a
+// value; an empty object decoded into a *struct therefore leaves the pointer
+// nil, which the plan reproduces by decoding into a temporary and publishing
+// it only when a leaf was set.
 
 const maxDecodeDepth = 512
 
@@ -52,23 +61,33 @@ func decodeWithPlan(root *objPlan, data []byte, v any) error {
 	defer parserPool.Put(ps)
 	ps.data = data
 	ps.pos = 0
-	if err := decodeStructObject(root, ps, unsafe.Pointer(rv.UnsafeAddr()), 0); err != nil {
+
+	// The container path decodes into a fresh container and binds it only on
+	// success, so a failed decode leaves the target untouched. Decode into a
+	// shallow copy and commit it only after the whole document parses.
+	tmp := reflect.New(rv.Type())
+	tmp.Elem().Set(rv)
+	if _, err := decodeStructObject(root, ps, tmp.UnsafePointer(), 0); err != nil {
 		return err
 	}
 	ps.skipWS()
 	if !ps.eof() {
 		return fmt.Errorf("json: trailing data after JSON document")
 	}
+	rv.Set(tmp.Elem())
 	return nil
 }
 
-func decodeStructObject(p *objPlan, ps *parser, base unsafe.Pointer, depth int) error {
+// decodeStructObject parses one object against p. The returned flag is true
+// when at least one known leaf stored a value (null leaves do not count),
+// mirroring binding.Present for a schema object view.
+func decodeStructObject(p *objPlan, ps *parser, base unsafe.Pointer, depth int) (bool, error) {
 	if depth > maxDecodeDepth {
-		return fmt.Errorf("json: JSON nesting too deep")
+		return false, fmt.Errorf("json: JSON nesting too deep")
 	}
 	ps.skipWS()
 	if err := ps.expect('{'); err != nil {
-		return err
+		return false, err
 	}
 
 	var seenMask uint64
@@ -77,27 +96,29 @@ func decodeStructObject(p *objPlan, ps *parser, base unsafe.Pointer, depth int) 
 	if useHeap {
 		seenHeap = make([]bool, p.nRequired)
 	}
+	present := false
 
 	if !ps.take('}') {
 		for {
 			key, keySpan, err := ps.parseKeySpan()
 			if err != nil {
-				return err
+				return false, err
 			}
 			if err := ps.expect(':'); err != nil {
-				return err
+				return false, err
 			}
 
 			n := lookupKey(p, key, keySpan)
 			if n == nil {
 				if err := ps.skipValue(); err != nil {
-					return err
+					return false, err
 				}
 			} else {
-				fp := unsafe.Pointer(uintptr(base) + n.offset)
-				if err := decodeField(n, ps, fp, depth); err != nil {
-					return err
+				set, err := decodeField(n, ps, base, depth)
+				if err != nil {
+					return false, err
 				}
+				present = present || set
 				if n.required {
 					idx := requiredPos(p, n)
 					if useHeap {
@@ -112,22 +133,24 @@ func decodeStructObject(p *objPlan, ps *parser, base unsafe.Pointer, depth int) 
 				break
 			}
 			if !ps.take(',') {
-				return ps.errf("expected ',' or '}' in object, got %q", ps.peek())
+				return false, ps.errf("expected ',' or '}' in object, got %q", ps.peek())
 			}
 		}
 	}
 
-	// Missing required fields error, like the schema-driven decoder.
+	// Missing required fields error, like the schema-driven decoder. A key
+	// present with a null value still satisfies the requirement, matching the
+	// container decoder's seen-mask bookkeeping.
 	for i := 0; i < p.nRequired; i++ {
 		seen := seenHeap[i]
 		if !useHeap {
 			seen = seenMask&(uint64(1)<<uint(i)) != 0
 		}
 		if !seen {
-			return fmt.Errorf("json: missing required field %q", p.fields[p.required[i]].name)
+			return false, fmt.Errorf("json: missing required field %q", p.fields[p.required[i]].name)
 		}
 	}
-	return nil
+	return present, nil
 }
 
 // requiredPos returns the compact position of n among the plan's required
@@ -208,93 +231,223 @@ func byteString(b []byte) string {
 	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
-func decodeField(n *fieldNode, ps *parser, fp unsafe.Pointer, depth int) error {
+// decodeField decodes one JSON value into every Go field bound to its name.
+// Synthetic dotted-path nodes write straight into the containing struct.
+// A null value is absence: consume it and leave every binding untouched.
+func decodeField(n *fieldNode, ps *parser, base unsafe.Pointer, depth int) (bool, error) {
 	ps.skipWS()
 	if ps.peek() == 'n' {
-		// Null is absence: consume it and leave the field untouched.
-		return ps.parseNull()
+		return false, ps.parseNull()
+	}
+	if n.synthetic {
+		return decodeStructObject(n.child, ps, base, depth+1)
+	}
+	if len(n.binds) == 0 {
+		return false, fmt.Errorf("json: field %q has no bindable target", n.name)
 	}
 
+	fp := unsafe.Pointer(uintptr(base) + n.binds[0].offset)
+	present, err := decodeValue(&n.valuePlan, ps, fp, depth)
+	if err != nil {
+		return false, err
+	}
+	// Duplicate tags all receive the decoded value, as the container binder
+	// rebinds every flattened field carrying the same schema name.
+	if len(n.binds) > 1 {
+		src := reflect.NewAt(n.typ, fp).Elem()
+		for _, b := range n.binds[1:] {
+			dst := reflect.NewAt(n.typ, unsafe.Pointer(uintptr(base)+b.offset)).Elem()
+			dst.Set(src)
+		}
+	}
+	return present, nil
+}
+
+// decodeValue decodes a non-null JSON value into fp, reporting whether a slot
+// was actually set. n.decErr (if any) is the field-level failure the container
+// path would raise when it encounters this value; it surfaces here rather
+// than at plan-build time so an omitted or null field stays harmless.
+func decodeValue(n *valuePlan, ps *parser, fp unsafe.Pointer, depth int) (bool, error) {
+	if n.decErr != nil {
+		return false, n.decErr
+	}
 	switch n.kind {
 	case kString:
 		s, err := ps.parseString()
 		if err != nil {
-			return err
+			return false, err
 		}
 		*(*string)(fp) = s
+		return true, nil
 	case kInt:
 		v, err := ps.parseInteger()
 		if err != nil {
-			return err
+			return false, err
 		}
-		setInt(fp, n.size, v)
+		if err := setInt(fp, n.size, v); err != nil {
+			return false, err
+		}
+		return true, nil
 	case kUint:
 		v, err := ps.parseInteger()
 		if err != nil {
-			return err
+			return false, err
 		}
 		if v < 0 {
-			return ps.errf("expected unsigned integer, got %d", v)
+			return false, ps.errf("expected unsigned integer, got %d", v)
 		}
-		setUint(fp, n.size, uint64(v))
+		if err := setUint(fp, n.size, uint64(v)); err != nil {
+			return false, err
+		}
+		return true, nil
 	case kFloat:
 		f, err := ps.parseFloat()
 		if err != nil {
-			return err
+			return false, err
 		}
 		if n.size == 4 {
 			*(*float32)(fp) = float32(f)
 		} else {
 			*(*float64)(fp) = f
 		}
+		return true, nil
 	case kBool:
 		b, err := ps.parseBool()
 		if err != nil {
-			return err
+			return false, err
 		}
 		*(*bool)(fp) = b
+		return true, nil
 	case kBytes:
 		s, err := ps.parseString()
 		if err != nil {
-			return err
+			return false, err
 		}
 		*(*[]byte)(fp) = decodeBytesValue(s)
+		return true, nil
+	case kTime:
+		// time.Time is an opaque object in the schema: an object body is
+		// consumed but no leaf is set, so the field (or its pointer) stays
+		// zero. Anything other than an object is a type mismatch.
+		ps.skipWS()
+		if ps.peek() != '{' {
+			return false, ps.errf("expected '{', got %q", ps.peek())
+		}
+		return false, ps.skipValue()
 	case kObject:
 		return decodeStructObject(n.child, ps, fp, depth+1)
+	case kPtr:
+		return decodePointer(n, ps, fp, depth)
 	case kArrayObject:
 		return decodeArrayObject(n, ps, fp, depth)
+	case kArrayTime:
+		return decodeArrayTime(n, ps, fp, depth)
 	case kArrayString, kArrayInt, kArrayUint, kArrayFloat, kArrayBool:
 		return decodeArray(n, ps, fp)
+	case kGeometry:
+		return decodeGeometry(n, ps, fp)
+	case kRecord, kUnknown:
+		v, err := ps.parseAny()
+		if err != nil {
+			return false, err
+		}
+		if err := coerceValue(n, fp, v); err != nil {
+			return false, err
+		}
+		return true, nil
 	default:
-		return errRefused
+		return false, fmt.Errorf("json: unsupported plan kind %d", n.kind)
 	}
-	return nil
 }
 
-func setInt(fp unsafe.Pointer, size uint8, v int64) {
+// decodePointer mirrors the container binder: reuse an existing pointed-to
+// value, allocate only when the pointer is nil, and publish a freshly
+// allocated element only when decoding actually stored a value.
+func decodePointer(n *valuePlan, ps *parser, fp unsafe.Pointer, depth int) (bool, error) {
+	p := *(*unsafe.Pointer)(fp)
+	allocated := p == nil
+	if allocated {
+		p = reflect.New(n.elemType).UnsafePointer()
+	}
+	present, err := decodeValue(n.elem, ps, p, depth)
+	if err != nil {
+		return false, err
+	}
+	if present && allocated {
+		*(*unsafe.Pointer)(fp) = p
+	}
+	return present, nil
+}
+
+// coerceValue writes a dynamically parsed value into a field using the
+// binder's coercion rules. The container binder can panic on shapes it
+// cannot convert (e.g. a non-string map key); surface that as a decode error
+// instead of propagating a panic to the caller.
+func coerceValue(n *valuePlan, fp unsafe.Pointer, v any) (err error) {
+	fv := reflect.NewAt(n.typ, fp).Elem()
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("json: cannot decode %s into %s: %v", valueTypeName(v), n.typ, r)
+		}
+	}()
+	return binding.SetFieldValue(fv, v)
+}
+
+func valueTypeName(v any) string {
+	if v == nil {
+		return "null"
+	}
+	return reflect.TypeOf(v).String()
+}
+
+func setInt(fp unsafe.Pointer, size uint8, v int64) error {
 	switch size {
 	case 1:
+		if v < math.MinInt8 || v > math.MaxInt8 {
+			return overflowErr(v, "int8")
+		}
 		*(*int8)(fp) = int8(v)
 	case 2:
+		if v < math.MinInt16 || v > math.MaxInt16 {
+			return overflowErr(v, "int16")
+		}
 		*(*int16)(fp) = int16(v)
 	case 4:
+		if v < math.MinInt32 || v > math.MaxInt32 {
+			return overflowErr(v, "int32")
+		}
 		*(*int32)(fp) = int32(v)
 	default:
 		*(*int64)(fp) = v
 	}
+	return nil
 }
 
-func setUint(fp unsafe.Pointer, size uint8, v uint64) {
+func setUint(fp unsafe.Pointer, size uint8, v uint64) error {
 	switch size {
 	case 1:
+		if v > math.MaxUint8 {
+			return overflowErr(int64(v), "uint8")
+		}
 		*(*uint8)(fp) = uint8(v)
 	case 2:
+		if v > math.MaxUint16 {
+			return overflowErr(int64(v), "uint16")
+		}
 		*(*uint16)(fp) = uint16(v)
 	case 4:
+		if v > math.MaxUint32 {
+			return overflowErr(int64(v), "uint32")
+		}
 		*(*uint32)(fp) = uint32(v)
 	default:
 		*(*uint64)(fp) = v
 	}
+	return nil
+}
+
+func overflowErr(v int64, typ string) error {
+	return fmt.Errorf("json: value %d overflows %s", v, typ)
 }
 
 // decodeBytesValue mirrors the codec's bytes read-back: invalid base64 is
@@ -307,10 +460,10 @@ func decodeBytesValue(s string) []byte {
 	return b
 }
 
-func decodeArrayObject(n *fieldNode, ps *parser, fp unsafe.Pointer, depth int) error {
+func decodeArrayObject(n *valuePlan, ps *parser, fp unsafe.Pointer, depth int) (bool, error) {
 	ps.skipWS()
 	if ps.peek() != '[' {
-		return ps.errf("expected array")
+		return false, ps.errf("expected array")
 	}
 	ps.pos++
 	h := (*sliceHeader)(fp)
@@ -319,26 +472,70 @@ func decodeArrayObject(n *fieldNode, ps *parser, fp unsafe.Pointer, depth int) e
 	// path always binds a fresh slice).
 	h.len = 0
 	if ps.take(']') {
-		// An empty JSON array decodes to an empty (non-nil) slice, matching
-		// the container round-trip.
 		setEmptySlice(fp, n)
-		return nil
+		return true, nil
 	}
 	for {
-		// Grow the slice by hand: the plan knows the element size and type.
 		if h.len == h.cap {
 			growSlice(n, h)
 		}
 		ep := unsafe.Pointer(uintptr(h.data) + uintptr(h.len)*n.elemSize)
 		h.len++
-		if err := decodeStructObject(n.child, ps, ep, depth+1); err != nil {
-			return err
+		if n.elemPtr {
+			p := reflect.New(n.elemType.Elem())
+			if _, err := decodeStructObject(n.child, ps, p.UnsafePointer(), depth+1); err != nil {
+				return false, err
+			}
+			*(*unsafe.Pointer)(ep) = p.UnsafePointer()
+		} else if _, err := decodeStructObject(n.child, ps, ep, depth+1); err != nil {
+			return false, err
 		}
 		if ps.take(']') {
-			return nil
+			return true, nil
 		}
 		if !ps.take(',') {
-			return ps.errf("expected ',' or ']' in array, got %q", ps.peek())
+			return false, ps.errf("expected ',' or ']' in array, got %q", ps.peek())
+		}
+	}
+}
+
+// decodeArrayTime consumes an array of opaque time objects. Each object
+// leaves its element zero; a pointer element still gets allocated, as the
+// container's array-of-object binder allocates a child per element.
+func decodeArrayTime(n *valuePlan, ps *parser, fp unsafe.Pointer, depth int) (bool, error) {
+	ps.skipWS()
+	if ps.peek() != '[' {
+		return false, ps.errf("expected array")
+	}
+	ps.pos++
+	h := (*sliceHeader)(fp)
+	h.len = 0
+	if ps.take(']') {
+		setEmptySlice(fp, n)
+		return true, nil
+	}
+	for {
+		if h.len == h.cap {
+			growSlice(n, h)
+		}
+		ep := unsafe.Pointer(uintptr(h.data) + uintptr(h.len)*n.elemSize)
+		h.len++
+		ps.skipWS()
+		if ps.peek() != '{' {
+			return false, ps.errf("expected '{', got %q", ps.peek())
+		}
+		if err := ps.skipValue(); err != nil {
+			return false, err
+		}
+		if n.elemPtr {
+			*(*unsafe.Pointer)(ep) = reflect.New(n.elemType.Elem()).UnsafePointer()
+		}
+		_ = depth
+		if ps.take(']') {
+			return true, nil
+		}
+		if !ps.take(',') {
+			return false, ps.errf("expected ',' or ']' in array, got %q", ps.peek())
 		}
 	}
 }
@@ -347,7 +544,7 @@ func decodeArrayObject(n *fieldNode, ps *parser, fp unsafe.Pointer, depth int) e
 // fp, matching what the container round-trip produces for an empty JSON
 // array. Its len and cap are zero, so handing the same header to every field
 // is safe: any append reallocates instead of writing into shared storage.
-func setEmptySlice(fp unsafe.Pointer, n *fieldNode) {
+func setEmptySlice(fp unsafe.Pointer, n *valuePlan) {
 	*(*sliceHeader)(fp) = n.emptyHdr
 }
 
@@ -360,7 +557,7 @@ func setEmptySlice(fp unsafe.Pointer, n *fieldNode) {
 // backing array without shading them, which is unsafe during a concurrent
 // collection. h.data (an unsafe.Pointer field) keeps the new backing
 // reachable afterwards.
-func growSlice(n *fieldNode, h *sliceHeader) {
+func growSlice(n *valuePlan, h *sliceHeader) {
 	newCap := h.cap * 2
 	if newCap == 0 {
 		newCap = 4
@@ -392,10 +589,10 @@ func growSlice(n *fieldNode, h *sliceHeader) {
 // decodeArray walks a JSON array of leaves, writing each element at its slot
 // in the (grown) backing array. The element decode is a direct switch on the
 // plan's kind: a closure here would escape and cost an allocation per array.
-func decodeArray(n *fieldNode, ps *parser, fp unsafe.Pointer) error {
+func decodeArray(n *valuePlan, ps *parser, fp unsafe.Pointer) (bool, error) {
 	ps.skipWS()
 	if ps.peek() != '[' {
-		return ps.errf("expected array")
+		return false, ps.errf("expected array")
 	}
 	ps.pos++
 	h := (*sliceHeader)(fp)
@@ -403,14 +600,20 @@ func decodeArray(n *fieldNode, ps *parser, fp unsafe.Pointer) error {
 	h.len = 0
 	if ps.take(']') {
 		setEmptySlice(fp, n)
-		return nil
+		return true, nil
 	}
 	for {
 		if h.len == h.cap {
 			growSlice(n, h)
 		}
-		ep := unsafe.Pointer(uintptr(h.data) + uintptr(h.len)*n.elemSize)
+		slot := unsafe.Pointer(uintptr(h.data) + uintptr(h.len)*n.elemSize)
 		h.len++
+		ep := slot
+		var p unsafe.Pointer
+		if n.elemPtr {
+			p = reflect.New(n.elemType.Elem()).UnsafePointer()
+			ep = p
+		}
 		var err error
 		switch n.kind {
 		case kArrayString:
@@ -421,15 +624,15 @@ func decodeArray(n *fieldNode, ps *parser, fp unsafe.Pointer) error {
 		case kArrayInt:
 			var v int64
 			if v, err = ps.parseInteger(); err == nil {
-				setInt(ep, n.size, v)
+				err = setInt(ep, n.size, v)
 			}
 		case kArrayUint:
 			var v int64
 			if v, err = ps.parseInteger(); err == nil {
 				if v < 0 {
-					return ps.errf("expected unsigned integer, got %d", v)
+					return false, ps.errf("expected unsigned integer, got %d", v)
 				}
-				setUint(ep, n.size, uint64(v))
+				err = setUint(ep, n.size, uint64(v))
 			}
 		case kArrayFloat:
 			var f float64
@@ -446,16 +649,197 @@ func decodeArray(n *fieldNode, ps *parser, fp unsafe.Pointer) error {
 				*(*bool)(ep) = b
 			}
 		default:
-			return errRefused
+			return false, fmt.Errorf("json: unsupported plan kind %d", n.kind)
 		}
 		if err != nil {
-			return err
+			return false, err
+		}
+		if n.elemPtr {
+			*(*unsafe.Pointer)(slot) = p
 		}
 		if ps.take(']') {
-			return nil
+			return true, nil
 		}
 		if !ps.take(',') {
-			return ps.errf("expected ',' or ']' in array, got %q", ps.peek())
+			return false, ps.errf("expected ',' or ']' in array, got %q", ps.peek())
+		}
+	}
+}
+
+// decodeGeometry parses an array of rings into the field's [][]float64 (or
+// [][]float32, whose coordinates the binder rejects on read-back).
+func decodeGeometry(n *valuePlan, ps *parser, fp unsafe.Pointer) (bool, error) {
+	ps.skipWS()
+	if ps.peek() != '[' {
+		return false, ps.errf("expected array")
+	}
+	ps.pos++
+	h := (*sliceHeader)(fp)
+	h.len = 0
+	if ps.take(']') {
+		setEmptySlice(fp, n)
+		return true, nil
+	}
+	for {
+		if h.len == h.cap {
+			growSlice(n, h)
+		}
+		ringSlot := unsafe.Pointer(uintptr(h.data) + uintptr(h.len)*n.elemSize)
+		h.len++
+		ps.skipWS()
+		if ps.peek() != '[' {
+			return false, ps.errf("expected '[' in geometry, got %q", ps.peek())
+		}
+		ps.pos++
+		rh := (*sliceHeader)(ringSlot)
+		rh.len = 0
+		for {
+			if rh.len == rh.cap {
+				growRing(n, rh)
+			}
+			v := unsafe.Pointer(uintptr(rh.data) + uintptr(rh.len)*uintptr(n.size))
+			rh.len++
+			f, err := ps.parseFloat()
+			if err != nil {
+				return false, err
+			}
+			if n.size == 4 {
+				return false, fmt.Errorf("binding: expected number, got float32")
+			}
+			*(*float64)(v) = f
+			if ps.take(']') {
+				break
+			}
+			if !ps.take(',') {
+				return false, ps.errf("expected ',' or ']' in geometry ring, got %q", ps.peek())
+			}
+		}
+		if ps.take(']') {
+			return true, nil
+		}
+		if !ps.take(',') {
+			return false, ps.errf("expected ',' or ']' in geometry, got %q", ps.peek())
+		}
+	}
+}
+
+// growRing grows one geometry ring in place. Ring elements are float64 (the
+// only accepted coordinate width), so the backing array is allocated directly
+// with the right type and copied with reflect.Copy for GC safety.
+func growRing(n *valuePlan, h *sliceHeader) {
+	newCap := h.cap * 2
+	if newCap == 0 {
+		newCap = 8
+	}
+	var old reflect.Value
+	if h.len > 0 {
+		old = reflect.NewAt(reflect.TypeFor[[]float64](), unsafe.Pointer(h)).Elem().Slice(0, h.len)
+	}
+	ns := reflect.MakeSlice(reflect.TypeFor[[]float64](), newCap, newCap)
+	if h.len > 0 {
+		reflect.Copy(ns, old)
+	}
+	h.data = ns.UnsafePointer()
+	h.cap = newCap
+}
+
+// ----------------------------------------------------------------------------
+// Dynamic JSON values
+// ----------------------------------------------------------------------------
+
+// parseAny parses an arbitrary JSON value. Numbers decode to int64 when
+// integral and float64 otherwise, matching the container parser.
+func (ps *parser) parseAny() (any, error) {
+	ps.skipWS()
+	switch c := ps.peek(); {
+	case c == '"':
+		return ps.parseString()
+	case c == '{':
+		return ps.parseObjectAny()
+	case c == '[':
+		return ps.parseArrayAny()
+	case c == 't':
+		if err := ps.literal("true"); err != nil {
+			return nil, err
+		}
+		return true, nil
+	case c == 'f':
+		if err := ps.literal("false"); err != nil {
+			return nil, err
+		}
+		return false, nil
+	case c == 'n':
+		if err := ps.literal("null"); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	case c == '-' || isDigit(c):
+		lit, err := ps.numberLit()
+		if err != nil {
+			return nil, err
+		}
+		for _, ch := range lit {
+			if ch == '.' || ch == 'e' || ch == 'E' {
+				return strconv.ParseFloat(string(lit), 64)
+			}
+		}
+		return strconv.ParseInt(string(lit), 10, 64)
+	default:
+		return nil, ps.errf("unexpected byte %q", c)
+	}
+}
+
+func (ps *parser) parseObjectAny() (map[string]any, error) {
+	out := map[string]any{}
+	if err := ps.expect('{'); err != nil {
+		return nil, err
+	}
+	if ps.take('}') {
+		return out, nil
+	}
+	for {
+		key, err := ps.parseString()
+		if err != nil {
+			return nil, err
+		}
+		if err := ps.expect(':'); err != nil {
+			return nil, err
+		}
+		v, err := ps.parseAny()
+		if err != nil {
+			return nil, err
+		}
+		out[key] = v
+		if ps.take('}') {
+			return out, nil
+		}
+		if !ps.take(',') {
+			return nil, ps.errf("expected ',' or '}' in object, got %q", ps.peek())
+		}
+	}
+}
+
+func (ps *parser) parseArrayAny() ([]any, error) {
+	out := make([]any, 0, 8)
+	ps.skipWS()
+	if ps.peek() != '[' {
+		return nil, ps.errf("expected array")
+	}
+	ps.pos++
+	if ps.take(']') {
+		return out, nil
+	}
+	for {
+		v, err := ps.parseAny()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+		if ps.take(']') {
+			return out, nil
+		}
+		if !ps.take(',') {
+			return nil, ps.errf("expected ',' or ']' in array, got %q", ps.peek())
 		}
 	}
 }

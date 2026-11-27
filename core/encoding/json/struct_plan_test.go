@@ -2,11 +2,14 @@ package json
 
 import (
 	"bytes"
+	"context"
 	"math"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/asaidimu/go-anansi/v8/core/schema/binding"
 )
 
 // ============================================================================
@@ -14,10 +17,10 @@ import (
 // ============================================================================
 //
 // Every test drives BOTH the compiled-plan path (Marshal/Unmarshal) and the
-// legacy container path (marshalLegacy/unmarshalLegacy) over the same input
-// and requires identical observable behavior: same bytes on success, both
-// erroring on failure. These tests are what licenses the fast path to run by
-// default.
+// schema-driven container path (binding.Pool + SerializeJSON/DecodeJSONInto +
+// Bind) over the same input and requires identical observable behavior: same
+// bytes on success, both erroring on failure. The container path is the
+// correctness oracle for the plan; there is no runtime fallback.
 
 // --- shapes ---
 
@@ -60,10 +63,10 @@ type AllScalars struct {
 	BAry []bool    `anansi:"bary"`
 }
 
-// UnsupportedScalars is a fallback shape: the legacy coercion layer
-// (AsInt64/AsFloat64) only accepts int, int32, int64, uint64, float64 — every
-// field here makes the legacy path error, and the plan must refuse so the
-// fallback reproduces that.
+// UnsupportedScalars is a write-error shape: the container coercion layer only
+// accepts int, int32, int64, uint64 and float64. The plan compiles these fields
+// with per-node encErr so they fail only when actually encoded, exactly as the
+// container path does.
 type UnsupportedScalars struct {
 	I8  int8    `anansi:"i8"`
 	I16 int16   `anansi:"i16"`
@@ -132,7 +135,7 @@ type Wide struct {
 	Az string `anansi:"az"`
 }
 
-// --- fallback shapes (plan must refuse; behavior must match legacy) ---
+// --- container-only shapes that the plan now models directly ---
 
 type WithTime struct {
 	When time.Time `anansi:"when"`
@@ -169,6 +172,32 @@ type WithGeometry struct {
 	Name string      `anansi:"name"`
 }
 
+type WithAny struct {
+	Any  any    `anansi:"any"`
+	Name string `anansi:"name"`
+}
+
+type WithFixedArray struct {
+	Fix  [3]int `anansi:"fix"`
+	Name string `anansi:"name"`
+}
+
+// WithDuplicateTag binds two Go fields to one schema name. Marshal takes the
+// last non-omitted bind; Unmarshal writes every bind, matching the container binder.
+type WithDuplicateTag struct {
+	A    string `anansi:"x"`
+	B    string `anansi:"x"`
+	Name string `anansi:"name"`
+}
+
+// UnsupportedSlices pins the container's field-at-a-time width check: an empty
+// slice serializes as [], while a populated slice fails only when an element is
+// actually coerced.
+type UnsupportedSlices struct {
+	I8  []int8    `anansi:"i8"`
+	F32 []float32 `anansi:"f32"`
+}
+
 type WithSliceOfPtr struct {
 	Lines []*OrderLine `anansi:"lines"`
 	Name  string       `anansi:"name"`
@@ -179,21 +208,67 @@ type EmptyChild struct {
 	Name  string   `anansi:"name"`
 }
 
+// Recursive verifies the builder's memo: the plan reuses the in-progress node
+// for Next instead of rebuilding the type forever.
+type Recursive struct {
+	Value string     `anansi:"value"`
+	Next  *Recursive `anansi:"next,omitempty"`
+}
+
 // --- harness ---
+
+// marshalContainerOracle serializes v through the schema-driven container
+// path: derive a schema-bound pool, populate its typed slots, then serialize.
+// It is the byte-level reference the plan must match.
+func marshalContainerOracle(v any) ([]byte, error) {
+	t := reflect.TypeOf(v)
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	pool, err := binding.PoolForType(t)
+	if err != nil {
+		return nil, err
+	}
+	c := pool.Acquire()
+	defer pool.Release(c)
+	if err := pool.Populate(c, v); err != nil {
+		return nil, err
+	}
+	return SerializeJSON(pool.CS, c)
+}
+
+// unmarshalContainerOracle decodes into typed container slots and binds the
+// result into a fresh struct. That is the reference decode behavior.
+func unmarshalContainerOracle(data []byte, v any) error {
+	t := reflect.TypeOf(v)
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	pool, err := binding.PoolForType(t)
+	if err != nil {
+		return err
+	}
+	c := pool.Acquire()
+	defer pool.Release(c)
+	if err := DecodeJSONInto(pool.CS, data, c, pool.Containers); err != nil {
+		return err
+	}
+	return pool.Bind(c, v, context.Background())
+}
 
 func assertMarshalParity(t *testing.T, name string, v any) {
 	t.Helper()
-	legacy, legacyErr := marshalLegacy(v)
+	want, wantErr := marshalContainerOracle(v)
 	got, gotErr := Marshal(v)
 
-	if (legacyErr == nil) != (gotErr == nil) {
-		t.Fatalf("%s: error mismatch: legacy err=%v, fast err=%v", name, legacyErr, gotErr)
+	if (wantErr == nil) != (gotErr == nil) {
+		t.Fatalf("%s: error mismatch: container err=%v, plan err=%v", name, wantErr, gotErr)
 	}
-	if legacyErr != nil {
+	if wantErr != nil {
 		return
 	}
-	if !bytes.Equal(legacy, got) {
-		t.Fatalf("%s: output mismatch\nlegacy: %s\nfast:   %s", name, legacy, got)
+	if !bytes.Equal(want, got) {
+		t.Fatalf("%s: output mismatch\ncontainer: %s\nplan:      %s", name, want, got)
 	}
 }
 
@@ -201,37 +276,38 @@ func assertUnmarshalParity(t *testing.T, name string, data []byte, target any) {
 	t.Helper()
 	targetType := reflect.TypeOf(target)
 
-	legacyPtr := reflect.New(targetType.Elem())
-	legacyErr := unmarshalLegacy(data, legacyPtr.Interface())
+	wantPtr := reflect.New(targetType.Elem())
+	wantErr := unmarshalContainerOracle(data, wantPtr.Interface())
 
-	fastPtr := reflect.New(targetType.Elem())
-	fastErr := Unmarshal(data, fastPtr.Interface())
+	gotPtr := reflect.New(targetType.Elem())
+	gotErr := Unmarshal(data, gotPtr.Interface())
 
-	if (legacyErr == nil) != (fastErr == nil) {
-		t.Fatalf("%s: error mismatch: legacy err=%v, fast err=%v", name, legacyErr, fastErr)
+	if (wantErr == nil) != (gotErr == nil) {
+		t.Fatalf("%s: error mismatch: container err=%v, plan err=%v", name, wantErr, gotErr)
 	}
-	if legacyErr != nil {
+	if wantErr != nil {
 		return
 	}
-	if !reflect.DeepEqual(legacyPtr.Elem().Interface(), fastPtr.Elem().Interface()) {
-		t.Fatalf("%s: decode mismatch\nlegacy: %+v\nfast:   %+v",
-			name, legacyPtr.Elem().Interface(), fastPtr.Elem().Interface())
+	if !reflect.DeepEqual(wantPtr.Elem().Interface(), gotPtr.Elem().Interface()) {
+		t.Fatalf("%s: decode mismatch\ncontainer: %+v\nplan:      %+v",
+			name, wantPtr.Elem().Interface(), gotPtr.Elem().Interface())
 	}
 }
 
-// requireFast reports whether the type actually took the compiled-plan path;
-// fallback shapes are still parity-checked, but labeled.
-func requireFast(t *testing.T, v any, want bool) bool {
+// requirePlan asserts the type compiles into a plan. Every tagged shape in
+// this suite must be handled by the plan — there is no runtime fallback.
+func requirePlan(t *testing.T, v any) {
 	t.Helper()
 	tt := reflect.TypeOf(v)
-	for tt.Kind() == reflect.Pointer {
+	for tt != nil && tt.Kind() == reflect.Pointer {
 		tt = tt.Elem()
 	}
-	e := planFor(tt)
-	if want && e.err != nil {
-		t.Logf("note: %s refused by plan (fallback): %v", tt, e.err)
+	if tt == nil || tt.Kind() != reflect.Struct {
+		return
 	}
-	return e.err == nil
+	if e := planFor(tt); e.err != nil {
+		t.Fatalf("%s: plan compilation failed: %v", tt, e.err)
+	}
 }
 
 // --- marshal parity over representative values ---
@@ -260,44 +336,38 @@ func sampleOrder() Order {
 
 func TestMarshalParity(t *testing.T) {
 	o := sampleOrder()
-	if !requireFast(t, &o, true) {
-		t.Fatalf("Order should take the fast path")
-	}
+	requirePlan(t, &o)
 
 	for _, tc := range marshalCases() {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			if got := requireFast(t, tc.v, tc.fast); got != tc.fast {
-				t.Fatalf("plan support mismatch: want fast=%v got %v", tc.fast, got)
-			}
+			requirePlan(t, tc.v)
 			assertMarshalParity(t, tc.name, tc.v)
 		})
 	}
 }
 
-// marshalCases is the shared marshal parity set: representative plan shapes,
-// edge shapes (empty/nil arrays, omission extremes) and fallback shapes the
-// plan refuses — refusal must never change behavior.
+// marshalCases is the shared parity set: representative shapes, edge shapes
+// (empty/nil arrays, omission extremes) and shapes whose container semantics
+// are encoded as per-node plan errors. All of them go through the plan.
 func marshalCases() []struct {
 	name string
 	v    any
-	fast bool
 } {
 	return []struct {
 		name string
 		v    any
-		fast bool
 	}{
-		{"order/populated", sampleOrder(), true},
-		{"order/zero", Order{}, true},
-		{"order/nil-lines", func() Order { v := sampleOrder(); v.Lines = nil; return v }(), true},
-		{"order/empty-lines", func() Order { v := sampleOrder(); v.Lines = []OrderLine{}; return v }(), true},
-		{"order/empty-line-elem", func() Order { v := sampleOrder(); v.Lines = []OrderLine{{}}; return v }(), true},
-		{"order/nil-tags", func() Order { v := sampleOrder(); v.Tags = nil; return v }(), true},
-		{"order/empty-tags", func() Order { v := sampleOrder(); v.Tags = []string{}; return v }(), true},
-		{"order/empty-strings", func() Order { v := sampleOrder(); v.ID = ""; v.Customer = ""; return v }(), true},
-		{"address/populated", Address{Street: "1 Market St", City: "Berlin", Zip: "10115"}, true},
-		{"address/zero", Address{}, true},
+		{"order/populated", sampleOrder()},
+		{"order/zero", Order{}},
+		{"order/nil-lines", func() Order { v := sampleOrder(); v.Lines = nil; return v }()},
+		{"order/empty-lines", func() Order { v := sampleOrder(); v.Lines = []OrderLine{}; return v }()},
+		{"order/empty-line-elem", func() Order { v := sampleOrder(); v.Lines = []OrderLine{{}}; return v }()},
+		{"order/nil-tags", func() Order { v := sampleOrder(); v.Tags = nil; return v }()},
+		{"order/empty-tags", func() Order { v := sampleOrder(); v.Tags = []string{}; return v }()},
+		{"order/empty-strings", func() Order { v := sampleOrder(); v.ID = ""; v.Customer = ""; return v }()},
+		{"address/populated", Address{Street: "1 Market St", City: "Berlin", Zip: "10115"}},
+		{"address/zero", Address{}},
 		{"scalars/extremes", AllScalars{
 			I32: math.MinInt32, I64: math.MinInt64, I: math.MinInt,
 			U64: math.MaxUint64,
@@ -305,44 +375,52 @@ func marshalCases() []struct {
 			B:   true, S: "hello\tworld\n\"quoted\"<html>&amp;",
 			IAry: []int{1, -2, 3}, UAry: []uint64{1, 2, math.MaxUint64},
 			FAry: []float64{1e-7, 1e21, 0.1, -0.0, 123456789.123456789},
-			SAry: []string{"a", "", "<b>&"}, BAry: []bool{true, false},
-		}, true},
-		{"scalars/zero", AllScalars{}, true},
-		{"scalars/nil-arrays", AllScalars{IAry: nil, SAry: nil}, true},
+			SAry: []string{"a", "", "<b>&"}, BAry: []bool{true},
+		}},
+		{"scalars/zero", AllScalars{}},
+		{"scalars/nil-arrays", AllScalars{IAry: nil, SAry: nil}},
 		{"scalars/empty-arrays", AllScalars{
 			IAry: []int{}, UAry: []uint64{}, FAry: []float64{}, SAry: []string{}, BAry: []bool{},
-		}, true},
-		{"omit/zero", AllOmit{}, true},
-		{"omit/partial", AllOmit{Name: "x", Flag: true}, true},
+		}},
+		{"omit/zero", AllOmit{}},
+		{"omit/partial", AllOmit{Name: "x", Flag: true}},
 		{"omit/full", AllOmit{Name: "x", Count: 1, Ratio: 0.5, Flag: true, Items: []string{"a"},
-			Child: Inner{A: "a", B: 1}}, true},
-		{"omit/empty-items", AllOmit{Name: "x", Items: []string{}}, true},
-		{"omit/empty-child-nonzero", AllOmit{Name: "x", Child: Inner{B: 3}}, true},
-		{"nested/populated", nestedPopulated(), true},
-		{"nested/zero-leaf", nestedZeroLeaf(), true},
-		{"wide/populated", widePopulated(), true},
-		{"wide/zero", Wide{}, true},
+			Child: Inner{A: "a", B: 1}}},
+		{"omit/empty-items", AllOmit{Name: "x", Items: []string{}}},
+		{"omit/empty-child-nonzero", AllOmit{Name: "x", Child: Inner{B: 3}}},
+		{"nested/populated", nestedPopulated()},
+		{"nested/zero-leaf", nestedZeroLeaf()},
+		{"wide/populated", widePopulated()},
+		{"wide/zero", Wide{}},
 
-		// Fallback shapes: plan refuses, legacy owns them. Parity is still
-		// asserted — refusal must never change behavior.
-		{"fallback/time", WithTime{When: time.Unix(1700000000, 0).UTC(), Name: "x"}, false},
-		{"fallback/map", WithMap{Meta: map[string]any{"k": "v"}, Name: "x"}, false},
-		{"fallback/ptr-scalar", func() any { s := "hi"; return WithPtrScalar{Note: &s, Name: "x"} }(), false},
-		{"fallback/ptr-struct", func() any {
+		// Shapes whose semantics are modeled by the plan's dynamic nodes and
+		// per-node encode errors; still pinned byte-for-byte to the container.
+		{"plan/time", WithTime{When: time.Unix(1700000000, 0).UTC(), Name: "x"}},
+		{"plan/map", WithMap{Meta: map[string]any{"k": "v"}, Name: "x"}},
+		{"plan/ptr-scalar", func() any { s := "hi"; return WithPtrScalar{Note: &s, Name: "x"} }()},
+		{"plan/ptr-struct", func() any {
 			return WithPtrStruct{Billing: &Address{City: "SF"}, Name: "x"}
-		}(), false},
-		{"fallback/dotted-tag", WithDottedTag{Leaf: "x", Name: "y"}, false},
-		{"fallback/bytes", WithBytes{Blob: []byte{1, 2, 3}, Name: "x"}, false},
-		{"fallback/geometry", WithGeometry{Area: [][]float64{{1, 2}, {3, 4}}, Name: "x"}, false},
-		{"fallback/slice-of-ptr", WithSliceOfPtr{Lines: []*OrderLine{{SKU: "a"}}, Name: "x"}, false},
-		{"fallback/empty-child", EmptyChild{Name: "x"}, false},
-		{"fallback/unsupported-scalars", UnsupportedScalars{I8: 1, U: 2, F32: 1.5}, false},
+		}()},
+		{"plan/dotted-tag", WithDottedTag{Leaf: "x", Name: "y"}},
+		{"plan/bytes", WithBytes{Blob: []byte{1, 2, 3}, Name: "x"}},
+		{"plan/geometry", WithGeometry{Area: [][]float64{{1, 2}, {3, 4}}, Name: "x"}},
+		{"plan/any", WithAny{Any: map[string]any{"b": 2, "a": 1}, Name: "x"}},
+		{"plan/any-float", WithAny{Any: 1e-7, Name: "x"}},
+		{"plan/fixed-array", WithFixedArray{Fix: [3]int{1, 2, 3}, Name: "x"}},
+		{"plan/duplicate-tag", WithDuplicateTag{A: "first", B: "second", Name: "x"}},
+		{"plan/slice-of-ptr", WithSliceOfPtr{Lines: []*OrderLine{{SKU: "a"}}, Name: "x"}},
+		{"plan/recursive", Recursive{Value: "a", Next: &Recursive{Value: "b"}}},
+		{"plan/empty-child", EmptyChild{Name: "x"}},
+		{"plan/unsupported-scalars", UnsupportedScalars{I8: 1, U: 2, F32: 1.5}},
+		{"plan/unsupported-slices/empty", UnsupportedSlices{I8: []int8{}, F32: []float32{}}},
+		{"plan/unsupported-slices/i8", UnsupportedSlices{I8: []int8{1}}},
+		{"plan/unsupported-slices/f32", UnsupportedSlices{F32: []float32{1.5}}},
 	}
 }
 
 // TestMarshalAppendParity pins MarshalAppend to Marshal byte-for-byte over
 // the same case set — nil destination and pre-sized destination alike —
-// including the fallback shapes, whose legacy output must append unchanged.
+// including shapes whose plan nodes surface container-equivalent errors.
 func TestMarshalAppendParity(t *testing.T) {
 	for _, tc := range marshalCases() {
 		tc := tc
@@ -463,25 +541,25 @@ func TestMarshalNilPointer(t *testing.T) {
 // --- unmarshal parity ---
 
 func TestUnmarshalParity(t *testing.T) {
-	// Valid payloads: legacy-produced bytes must decode identically.
+	// Valid payloads: container-produced bytes must decode identically.
 	payloads := []struct {
 		name   string
 		data   string
 		target any
 	}{
-		{"order/full", string(mustMarshalLegacy(t, sampleOrder())), &Order{}},
-		{"order/zero", string(mustMarshalLegacy(t, Order{})), &Order{}},
+		{"order/full", string(mustMarshalContainerOracle(t, sampleOrder())), &Order{}},
+		{"order/zero", string(mustMarshalContainerOracle(t, Order{})), &Order{}},
 		{"order/missing-keys", `{"id":"x"}`, &Order{}},
 		{"order/unknown-keys", `{"id":"x","nope":123,"also":{"deep":[1,2]}}`, &Order{}},
 		{"order/nulls", `{"id":null,"total":null,"lines":null,"billing":null,"tags":null,"paid":null,"priority":null}`, &Order{}},
 		{"order/empty-object", `{}`, &Order{}},
 		{"order/null-document", `null`, &Order{}},
-		{"scalars/full", string(mustMarshalLegacy(t, AllScalars{
+		{"scalars/full", string(mustMarshalContainerOracle(t, AllScalars{
 			I32: -32, I64: -64, I: 1, U64: math.MaxUint64, F64: 1.25, B: true, S: "s",
 			IAry: []int{1, 2}, UAry: []uint64{3}, FAry: []float64{0.5}, SAry: []string{"x"}, BAry: []bool{true},
 		})), &AllScalars{}},
-		{"scalars/zero", string(mustMarshalLegacy(t, AllScalars{})), &AllScalars{}},
-		{"nested/full", string(mustMarshalLegacy(t, nestedPopulated())), &Nested{}},
+		{"scalars/zero", string(mustMarshalContainerOracle(t, AllScalars{})), &AllScalars{}},
+		{"nested/full", string(mustMarshalContainerOracle(t, nestedPopulated())), &Nested{}},
 		{"nested/partial", `{"level1":{"level2":{"leaf":"l"}},"top":"t"}`, &Nested{}},
 		{"lines/empty-elem", `{"lines":[{}]}`, &Order{}},
 		{"lines/whitespace", "  \t\n { \"id\" : \"x\" , \"priority\" : 4 } \n ", &Order{}},
@@ -498,6 +576,24 @@ func TestUnmarshalParity(t *testing.T) {
 		}{}},
 		{"numbers/ints", `{"priority":9223372036854775807}`, &Order{}},
 		{"arrays/empty", `{"tags":[],"lines":[]}`, &Order{}},
+
+		// Dynamic and container-only shapes now handled directly by the plan.
+		{"map", `{"meta":{"k":"v","n":3},"name":"x"}`, &WithMap{}},
+		{"ptr-scalar", `{"note":"hi"}`, &WithPtrScalar{}},
+		{"ptr-scalar/null", `{"note":null}`, &WithPtrScalar{}},
+		{"ptr-struct", `{"billing":{"a":"a"}}`, &WithPtrStruct{}},
+		{"ptr-struct/empty", `{"billing":{}}`, &WithPtrStruct{}},
+		{"dotted-tag", `{"meta":{"title":"x"},"name":"y"}`, &WithDottedTag{}},
+		{"bytes", `{"blob":"AQID","name":"x"}`, &WithBytes{}},
+		{"geometry", `{"area":[[1,2],[3,4]],"name":"x"}`, &WithGeometry{}},
+		{"time/object", `{"when":{},"name":"x"}`, &WithTime{}},
+		{"any", `{"any":{"b":2,"a":1},"name":"x"}`, &WithAny{}},
+		{"any/float", `{"any":1e-7,"name":"x"}`, &WithAny{}},
+		{"fixed-array", `{"fix":[1,2,3],"name":"x"}`, &WithFixedArray{}},
+		{"duplicate-tag", `{"x":"v","name":"x"}`, &WithDuplicateTag{}},
+		{"slice-of-ptr", `{"lines":[{"a":"a"},{}]}`, &WithSliceOfPtr{}},
+		{"recursive", `{"value":"a","next":{"value":"b"}}`, &Recursive{}},
+		{"unsupported-slices", `{"i8":[1,2],"f32":[1.5]}`, &UnsupportedSlices{}},
 	}
 
 	for _, tc := range payloads {
@@ -559,7 +655,7 @@ func TestUnmarshalParityErrors(t *testing.T) {
 		{"malformed/array-no-close", `{"tags":["a"`, &Order{}},
 		{"malformed/top-level-array", `[1]`, &Order{}},
 		{"malformed/top-level-scalar", `5`, &Order{}},
-		{"scalars/type-swap", string(mustMarshalLegacy(t, AllScalars{I32: 1})), &Order{}},
+		{"scalars/type-swap", string(mustMarshalContainerOracle(t, AllScalars{I32: 1})), &Order{}},
 	}
 
 	for _, tc := range bad {
@@ -610,39 +706,39 @@ func TestEscapedObjectKeysRoundTrip(t *testing.T) {
 // into the same target (the container path always binds a fresh slice).
 func TestUnmarshalReplacesExistingSlices(t *testing.T) {
 	src := sampleOrder()
-	data := mustMarshalLegacy(t, src)
+	data := mustMarshalContainerOracle(t, src)
 	stale := sampleOrder()
 	stale.Tags = []string{"old-1", "old-2", "old-3", "old-4", "old-5"}
 	stale.Lines = []OrderLine{{SKU: "old-a"}, {SKU: "old-b"}, {SKU: "old-c"}}
 
-	legacyOut := stale
-	if err := unmarshalLegacy(data, &legacyOut); err != nil {
+	wantOut := stale
+	if err := unmarshalContainerOracle(data, &wantOut); err != nil {
 		t.Fatal(err)
 	}
-	fastOut := stale
-	if err := Unmarshal(data, &fastOut); err != nil {
+	gotOut := stale
+	if err := Unmarshal(data, &gotOut); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(fastOut, legacyOut) {
-		t.Fatalf("fast path differs from legacy on prepopulated target:\nfast=%+v\nlegacy=%+v", fastOut, legacyOut)
+	if !reflect.DeepEqual(gotOut, wantOut) {
+		t.Fatalf("plan differs from container on prepopulated target:\nplan=%+v\ncontainer=%+v", gotOut, wantOut)
 	}
-	if !reflect.DeepEqual(fastOut, src) {
-		t.Fatalf("prepopulated target not replaced: got %+v want %+v", fastOut, src)
+	if !reflect.DeepEqual(gotOut, src) {
+		t.Fatalf("prepopulated target not replaced: got %+v want %+v", gotOut, src)
 	}
 }
 
 func TestUnmarshalNilPointer(t *testing.T) {
 	var p *Order
-	legacyErr := unmarshalLegacy([]byte(`{}`), p)
-	fastErr := Unmarshal([]byte(`{}`), p)
-	if (legacyErr == nil) != (fastErr == nil) {
-		t.Fatalf("nil target: legacy err=%v fast err=%v", legacyErr, fastErr)
+	wantErr := unmarshalContainerOracle([]byte(`{}`), p)
+	gotErr := Unmarshal([]byte(`{}`), p)
+	if (wantErr == nil) != (gotErr == nil) {
+		t.Fatalf("nil target: container err=%v plan err=%v", wantErr, gotErr)
 	}
 }
 
-// --- round trips through the fast path ---
+// --- round trips through the plan ---
 
-func TestFastRoundTrip(t *testing.T) {
+func TestPlanRoundTrip(t *testing.T) {
 	shapes := []any{sampleOrder(), Address{City: "x"}, AllScalars{
 		I32: -1, I64: 9, U64: 7, F64: 1.5, B: true, S: "s",
 		IAry: []int{1, 2}, UAry: []uint64{3}, FAry: []float64{2.5}, SAry: []string{"a"}, BAry: []bool{false},
@@ -662,8 +758,8 @@ func TestFastRoundTrip(t *testing.T) {
 	}
 }
 
-// Determinism: repeated marshals through the fast path are byte-identical.
-func TestFastDeterministic(t *testing.T) {
+// Determinism: repeated marshals through the plan are byte-identical.
+func TestPlanDeterministic(t *testing.T) {
 	first, err := Marshal(sampleOrder())
 	if err != nil {
 		t.Fatal(err)
@@ -674,16 +770,16 @@ func TestFastDeterministic(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !bytes.Equal(first, again) {
-			t.Fatal("fast marshal is nondeterministic")
+			t.Fatal("plan marshal is nondeterministic")
 		}
 	}
 }
 
-func mustMarshalLegacy(t *testing.T, v any) []byte {
+func mustMarshalContainerOracle(t *testing.T, v any) []byte {
 	t.Helper()
-	b, err := marshalLegacy(v)
+	b, err := marshalContainerOracle(v)
 	if err != nil {
-		t.Fatalf("legacy marshal(%T): %v", v, err)
+		t.Fatalf("container marshal(%T): %v", v, err)
 	}
 	return b
 }

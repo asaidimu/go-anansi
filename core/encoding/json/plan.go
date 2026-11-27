@@ -1,9 +1,10 @@
 package json
 
 import (
-	"errors"
+	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -16,17 +17,25 @@ import (
 // TYPE PLAN COMPILER
 // ============================================================================
 //
-// The fast path compiles, once per Go type, a static plan that maps the
-// struct's anansi-tagged fields directly to and from JSON bytes: field
-// offsets, precomputed escaped key literals, per-field encoders, and the
-// schema's required-field flags. Marshal and Unmarshal then run without
-// per-call reflection, boxing, path resolution, or container traffic.
+// The plan compiles, once per Go type, a static tree describing exactly how the
+// struct maps to and from JSON bytes: field offsets, precomputed escaped key
+// literals, per-field codecs, schema required-field flags, and dotted-tag
+// grouping. Marshal and Unmarshal run that tree directly — no per-call
+// reflection, boxing, path resolution, or container traffic for the shapes
+// whose semantics are static.
 //
-// The plan refuses (err != nil) any shape the legacy container path handles
-// that the fast path does not model exactly — time.Time fields, maps,
-// pointer fields, dotted tag paths, geometry overrides, system-model embeds,
-// … — and the caller falls back. Byte-for-byte output parity with the legacy
-// path is pinned by the differential tests in plan_test.go.
+// Shapes the container path rejects outright (time.Time on write, []byte on
+// write, unsupported integer/float widths on write, non-string map keys on
+// read, …) are still compiled, but their node carries an error that surfaces
+// only when that value is actually encoded or decoded. This mirrors the
+// container path's field-at-a-time failures (e.g. an omitempty int8 field is
+// harmless when zero) without any whole-object fallback.
+//
+// Dynamic shapes (maps, interface values, fixed arrays, nested unknown
+// slices) compile to nodes that normalize through binding.NormalizeValue on
+// write and bind through binding.SetFieldValue on read — exactly the value
+// semantics the container walker uses — while the surrounding object tree
+// remains plan-driven.
 
 type fieldKind uint8
 
@@ -36,43 +45,65 @@ const (
 	kUint             // unsigned integer, storage width in size
 	kFloat            // float32 or float64
 	kBool
-	kBytes // []byte
+	kBytes // []byte: decodable, not encodable through the container coercion
+	kTime  // time.Time: decodable as an opaque object, not encodable
 	kObject
+	kPtr
 	kArrayObject
+	kArrayTime
 	kArrayString
 	kArrayInt
 	kArrayUint
 	kArrayFloat
 	kArrayBool
+	kGeometry // [][]float64 (or [][]float32, which the container rejects on write)
+	kRecord   // map[string]T
+	kUnknown  // interface, fixed array, uintptr, nested unknown slices, …
 )
 
-// maxPlanDepth bounds object nesting; deeper shapes fall back to the legacy
-// path (Go value structs cannot recurse without pointers, so this is paranoia,
-// not a reachable limit).
-const maxPlanDepth = 32
+// maxPlanDepth bounds object nesting. Recursive Go types are handled by the
+// builder's per-type/per-slot memo; this is a safety net for pathological
+// anonymous nesting, not a reachable limit for ordinary structs.
+const maxPlanDepth = 256
 
-var (
-	errRefused = errors.New("json: type not supported by the fast path")
-	errDepth   = errors.New("json: struct nesting too deep for the fast path")
-)
+var errDepth = fmt.Errorf("json: struct nesting too deep to compile")
+
+type valuePlan struct {
+	kind fieldKind
+	typ  reflect.Type // Go type of the value slot itself
+	size uint8        // numeric storage width (scalars and array elements)
+
+	child *objPlan // kObject / kArrayObject element plan
+	elem  *valuePlan
+
+	// Slice machinery (kArray*, kBytes, kGeometry).
+	elemType  reflect.Type // element type (pointer type for slices of pointers)
+	elemSize  uintptr
+	elemPtr   bool
+	sliceType reflect.Type
+	emptyHdr  sliceHeader
+	growTypes []reflect.Type
+
+	// encErr / decErr surface field-level failures exactly when the field is
+	// actually encoded or decoded. A nil error means the node is usable.
+	encErr error
+	decErr error
+}
+
+type fieldBind struct {
+	offset    uintptr
+	omitEmpty bool
+	zeroFn    func(unsafe.Pointer) bool
+}
 
 type fieldNode struct {
+	valuePlan
+
 	name      string
 	keyLit    []byte // `"name":` with JSON escaping applied, precomputed
-	kind      fieldKind
-	size      uint8   // int/uint/float storage width in bytes
-	offset    uintptr // field offset within its struct
-	omitEmpty bool
-
-	// object kinds
-	child     *objPlan                  // kObject / kArrayObject element plan
-	elemSize  uintptr                   // kArrayObject element stride
-	elemType  reflect.Type              // element Go type (kArrayObject growth)
-	sliceType reflect.Type              // precomputed reflect.SliceOf(elemType)
-	emptyHdr  sliceHeader               // shared zero-length, non-nil slice header for []
-	growTypes []reflect.Type            // [cap]elem array types for growth caps 4,8,...,1024; index = log2(cap)-2
-	zeroFn    func(unsafe.Pointer) bool // kObject: reports all-leaves-zero (IsZero parity)
-	required  bool                      // decode: schema marks the field required
+	binds     []fieldBind
+	required  bool
+	synthetic bool // dotted-tag grouping: maps straight onto the parent base
 }
 
 type objPlan struct {
@@ -85,7 +116,7 @@ type objPlan struct {
 
 type planEntry struct {
 	root *objPlan
-	err  error // non-nil ⇒ use the legacy path for this type
+	err  error
 }
 
 var planCache sync.Map // reflect.Type -> *planEntry
@@ -96,7 +127,8 @@ var planCache sync.Map // reflect.Type -> *planEntry
 // through. Each doubling is a single reflect.New of a [cap]elem type;
 // reflect.MakeSlice would box a second, header-shaped object for its Value
 // on every call.
-func initSliceGrowth(n *fieldNode, elem reflect.Type) {
+func initSliceGrowth(n *valuePlan, elem reflect.Type) {
+	n.elemType = elem
 	n.sliceType = reflect.SliceOf(elem)
 	n.elemSize = elem.Size()
 	v := reflect.MakeSlice(n.sliceType, 0, 0)
@@ -108,8 +140,8 @@ func initSliceGrowth(n *fieldNode, elem reflect.Type) {
 
 var timeType = reflect.TypeFor[time.Time]()
 
-// planFor returns the cached compiled plan for t (a struct type). A refusal
-// is cached too, so unsupported types pay the probe once.
+// planFor returns the cached compiled encode plan for t (a struct type).
+// Compilation failures are cached too, so unsupported types pay the probe once.
 func planFor(t reflect.Type) *planEntry {
 	if v, ok := planCache.Load(t); ok {
 		return v.(*planEntry)
@@ -126,7 +158,7 @@ func planFor(t reflect.Type) *planEntry {
 }
 
 // planForDecode builds (or loads) the plan with schema required-flags bound
-// in, via the same cached pool the legacy path uses.
+// in, via the same cached pool the container path uses.
 func planForDecode(t reflect.Type) (*planEntry, error) {
 	key := decodePlanKey{t}
 	if v, ok := planCache.Load(key); ok {
@@ -160,77 +192,228 @@ func slotFieldIndex(cs *definition.CompiledSchema, slot definition.SchemaSlot, n
 	return -1
 }
 
-// buildPlan compiles t's fields into an objPlan. When cs is non-nil the
-// schema slot at slotIdx supplies required flags and per-child slots; the
-// binding fields must match it exactly or the plan is refused.
+// ----------------------------------------------------------------------------
+// Builder
+// ----------------------------------------------------------------------------
+
+type planKey struct {
+	t    reflect.Type
+	slot int
+}
+
+type planBuilder struct {
+	cs   *definition.CompiledSchema
+	memo map[planKey]*objPlan
+}
+
+// buildPlan compiles t's fields into an objPlan. When cs is non-nil the schema
+// slot at slotIdx supplies required flags and per-child slots.
 func buildPlan(t reflect.Type, cs *definition.CompiledSchema, slotIdx int, depth int) (*objPlan, error) {
+	b := &planBuilder{cs: cs, memo: make(map[planKey]*objPlan)}
+	return b.build(t, slotIdx, depth)
+}
+
+// buildField is the schema-independent tree node assembled from FieldSpecs
+// before the final objPlan is frozen. Intermediate dotted-path segments create
+// synthetic nodes that only group JSON keys; they do not advance the base
+// pointer because their leaves live in the same Go struct as their siblings.
+type buildObj struct {
+	fields []*buildField
+	byName map[string]*buildField
+}
+
+type buildField struct {
+	name      string
+	leaf      bool
+	synthetic bool
+	typ       reflect.Type
+	binds     []fieldBind
+	children  *buildObj
+	required  bool
+	fd        definition.FieldDescriptor
+	hasFD     bool
+}
+
+func newBuildObj() *buildObj {
+	return &buildObj{byName: make(map[string]*buildField)}
+}
+
+func (o *buildObj) add(f *buildField) {
+	o.fields = append(o.fields, f)
+	o.byName[f.name] = f
+}
+
+func (b *planBuilder) build(t reflect.Type, slotIdx int, depth int) (*objPlan, error) {
 	if depth > maxPlanDepth {
 		return nil, errDepth
 	}
-
+	if b.cs != nil && (slotIdx < 0 || slotIdx >= len(b.cs.Schemas)) {
+		return nil, fmt.Errorf("json: schema slot %d out of range", slotIdx)
+	}
+	// A type already under construction at the same schema slot is recursive
+	// (through a pointer, slice, or map). Reuse the in-progress plan; its fields
+	// are filled before the enclosing compile returns. Different slots get
+	// separate plans because their required-field sets can differ.
+	key := planKey{t: t, slot: slotIdx}
+	if p, ok := b.memo[key]; ok {
+		return p, nil
+	}
 	specs, err := binding.FieldsForType(t)
 	if err != nil {
 		return nil, err
 	}
 
-	var slot definition.SchemaSlot
-	if cs != nil {
-		if slotIdx >= len(cs.Schemas) {
-			return nil, errRefused
-		}
-		slot = cs.Schemas[slotIdx]
-	}
-
 	p := &objPlan{byName: make(map[string]*fieldNode, len(specs))}
+	b.memo[key] = p
+
+	root := newBuildObj()
 	for i := range specs {
 		spec := &specs[i]
 		if spec.IsSystemEmbed {
-			// The legacy path errors while resolving system-embed fields
-			// against the system-free DTO schema; refuse so the fallback
-			// reproduces that.
-			return nil, errRefused
+			// The extracted schema omits embedded system models, so the
+			// container path cannot resolve their fields either; report the
+			// same unsupported shape instead of silently dropping it.
+			return nil, fmt.Errorf("json: %s: embedded system-model fields are not supported by the struct codec", t)
 		}
-		if _, dup := p.byName[spec.Name]; dup {
-			return nil, errRefused
-		}
-		if spec.Name == "" || containsByte(spec.Name, '.') {
-			// Dotted tag paths restructure the document; the legacy path
-			// owns them.
-			return nil, errRefused
-		}
-
-		n := &fieldNode{
-			name:      spec.Name,
-			keyLit:    appendKeyLit(nil, spec.Name),
-			omitEmpty: spec.OmitEmpty,
-		}
-		var fd definition.FieldDescriptor
-		if cs != nil {
-			j := slotFieldIndex(cs, slot, spec.Name)
-			if j < 0 {
-				return nil, errRefused
-			}
-			fd = cs.Descriptors[int(slot.FieldStart)+j]
-			n.required = fd.Required()
-		}
-
-		if err := classifyField(n, spec.Type, cs, fd, depth); err != nil {
+		if err := b.addSpec(root, t, spec, slotIdx); err != nil {
 			return nil, err
 		}
+	}
+	if err := b.finishObj(p, root, depth); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
 
-		if n.offset, err = offsetOf(t, spec.Index); err != nil {
-			return nil, err
+// addSpec routes one bindable field into the build tree, creating synthetic
+// object nodes for every dotted-path segment except the leaf.
+func (b *planBuilder) addSpec(root *buildObj, owner reflect.Type, spec *binding.FieldSpec, slotIdx int) error {
+	if spec.Name == "" {
+		return fmt.Errorf("json: %s: empty field name", owner)
+	}
+	segs := strings.Split(spec.Name, ".")
+	for _, seg := range segs {
+		if seg == "" {
+			return fmt.Errorf("json: %s: invalid dotted field name %q", owner, spec.Name)
 		}
-
-		p.fields = append(p.fields, *n)
-		p.byName[spec.Name] = &p.fields[len(p.fields)-1]
-		if n.required {
-			p.nRequired++
-		}
-		p.sizeHint += fieldSizeHint(n)
 	}
 
-	if cs != nil && p.nRequired > 0 {
+	// Resolve the schema descriptors for every segment (the object's slot →
+	// … → leaf) so required flags and child slots attach to the right node.
+	var fds []definition.FieldDescriptor
+	if b.cs != nil {
+		slot := slotIdx
+		for i, seg := range segs {
+			slotDef := b.cs.Schemas[slot]
+			j := slotFieldIndex(b.cs, slotDef, seg)
+			if j < 0 {
+				return fmt.Errorf("json: %s: field %q is absent from the derived schema", owner, spec.Name)
+			}
+			fd := b.cs.Descriptors[int(slotDef.FieldStart)+j]
+			fds = append(fds, fd)
+			if i != len(segs)-1 {
+				if fd.Terminal() || fd.ChildSchemaIdx() == definition.FdNoChild {
+					return fmt.Errorf("json: %s: field %q is not an object", owner, spec.Name)
+				}
+				slot = int(fd.ChildSchemaIdx())
+			}
+		}
+	}
+
+	off, err := offsetOf(owner, spec.Index)
+	if err != nil {
+		return err
+	}
+
+	obj := root
+	for i, seg := range segs {
+		last := i == len(segs)-1
+		f := obj.byName[seg]
+		if last {
+			if f == nil {
+				f = &buildField{name: seg, leaf: true, typ: spec.Type}
+				obj.add(f)
+			} else if !f.leaf {
+				return fmt.Errorf("json: %s: field %q collides with a nested field group", owner, spec.Name)
+			} else if f.typ != spec.Type {
+				return fmt.Errorf("json: %s: duplicate field %q has conflicting types %s and %s",
+					owner, spec.Name, f.typ, spec.Type)
+			}
+			f.binds = append(f.binds, fieldBind{
+				offset:    off,
+				omitEmpty: spec.OmitEmpty,
+				zeroFn:    zeroFunc(spec.Type),
+			})
+			if len(fds) > 0 {
+				f.fd = fds[len(fds)-1]
+				f.hasFD = true
+				f.required = f.required || f.fd.Required()
+			}
+			return nil
+		}
+
+		if f == nil {
+			f = &buildField{name: seg, synthetic: true, children: newBuildObj()}
+			if len(fds) > 0 {
+				f.fd = fds[i]
+				f.hasFD = true
+				f.required = f.fd.Required()
+			}
+			obj.add(f)
+		} else if f.leaf || !f.synthetic {
+			return fmt.Errorf("json: %s: field %q collides with a nested field group", owner, spec.Name)
+		} else if len(fds) > 0 {
+			// A sibling dotted path resolved the same synthetic group; the
+			// group is required if any leaf (or the group itself) is.
+			f.required = f.required || fds[i].Required()
+		}
+		obj = f.children
+	}
+	return nil
+}
+
+// finishObj freezes a build tree into an objPlan, classifying leaves and
+// recursively freezing synthetic children.
+func (b *planBuilder) finishObj(p *objPlan, bo *buildObj, depth int) error {
+	p.fields = make([]fieldNode, 0, len(bo.fields))
+	for _, f := range bo.fields {
+		n := fieldNode{
+			name:   f.name,
+			keyLit: appendKeyLit(nil, f.name),
+		}
+		if f.synthetic {
+			n.kind = kObject
+			n.synthetic = true
+			n.typ = nil
+			n.required = f.required
+			n.child = &objPlan{byName: make(map[string]*fieldNode)}
+			if err := b.finishObj(n.child, f.children, depth+1); err != nil {
+				return err
+			}
+		} else {
+			n.binds = f.binds
+			n.required = f.required
+			childSlot := 0
+			if b.cs != nil && f.hasFD {
+				childSlot = int(childSlotIdx(b.cs, f.fd))
+			}
+			if err := b.classify(&n.valuePlan, f.typ, f.fd, childSlot, depth); err != nil {
+				return err
+			}
+		}
+		p.fields = append(p.fields, n)
+	}
+
+	if p.nRequired > 0 {
+		p.required = p.required[:0]
+	}
+	p.nRequired = 0
+	for i := range p.fields {
+		if p.fields[i].required {
+			p.nRequired++
+		}
+	}
+	if p.nRequired > 0 {
 		for i := range p.fields {
 			if p.fields[i].required {
 				p.required = append(p.required, int16(i))
@@ -239,102 +422,151 @@ func buildPlan(t reflect.Type, cs *definition.CompiledSchema, slotIdx int, depth
 	}
 
 	sortFields(p)
-	if err := buildZeroChecks(p); err != nil {
-		return nil, err
+	for i := range p.fields {
+		p.byName[p.fields[i].name] = &p.fields[i]
+		p.sizeHint += fieldSizeHint(&p.fields[i])
 	}
-	return p, nil
-}
-
-// classifyField fills in kind/size/child from the field's Go type, refusing
-// shapes the fast path does not model. When cs is non-nil, fd carries the
-// schema slot of object children for the sub-plan.
-//
-// Scalar widths deliberately mirror the legacy coercion layer exactly
-// (binding.AsInt64/AsFloat64 accept int, int32, int64, uint64, float64):
-// other widths error on the container path, so the plan refuses them and the
-// fallback reproduces the error.
-func classifyField(n *fieldNode, t reflect.Type, cs *definition.CompiledSchema, fd definition.FieldDescriptor, depth int) error {
-	switch t.Kind() {
-	case reflect.String:
-		n.kind, n.size = kString, 0
-		return nil
-	case reflect.Int, reflect.Int32, reflect.Int64:
-		n.kind, n.size = kInt, uint8(t.Size())
-		return nil
-	case reflect.Uint64:
-		n.kind, n.size = kUint, uint8(t.Size())
-		return nil
-	case reflect.Float64:
-		n.kind, n.size = kFloat, uint8(t.Size())
-		return nil
-	case reflect.Bool:
-		n.kind, n.size = kBool, 0
-		return nil
-	case reflect.Slice:
-		return classifySlice(n, t, cs, fd, depth)
-	case reflect.Struct:
-		if t == timeType {
-			return errRefused
-		}
-		return classifyObject(n, t, cs, childSlotIdx(cs, fd), depth)
-	}
-	// int8/int16, other uint widths, float32, maps, pointers, interfaces,
-	// arrays, … are refused: the legacy coercion errors on them too.
-	return errRefused
-}
-
-func classifySlice(n *fieldNode, t reflect.Type, cs *definition.CompiledSchema, fd definition.FieldDescriptor, depth int) error {
-	elem := t.Elem()
-	switch {
-	case elem.Kind() == reflect.Uint8:
-		// The legacy walk converts []byte to []any and the bytes slot then
-		// rejects it — the legacy path errors on bytes fields, so refuse and
-		// let the fallback reproduce that.
-		return errRefused
-	case elem.Kind() == reflect.Struct && elem != timeType:
-		n.kind = kArrayObject
-		n.elemType = elem
-		initSliceGrowth(n, elem)
-		var err error
-		n.child, err = buildPlan(elem, cs, int(childSlotIdx(cs, fd)), depth+1)
-		if err != nil {
-			return err
-		}
-		if n.child.lenFields() == 0 {
-			return errRefused
-		}
-		return nil
-	}
-	switch elem.Kind() {
-	case reflect.String:
-		n.kind = kArrayString
-	case reflect.Int, reflect.Int32, reflect.Int64:
-		n.kind = kArrayInt
-	case reflect.Uint64:
-		n.kind = kArrayUint
-	case reflect.Float64:
-		n.kind = kArrayFloat
-	case reflect.Bool:
-		n.kind = kArrayBool
-	default:
-		return errRefused
-	}
-	n.elemType = elem
-	initSliceGrowth(n, elem)
 	return nil
 }
 
-func classifyObject(n *fieldNode, t reflect.Type, cs *definition.CompiledSchema, slotIdx uint8, depth int) error {
-	n.kind = kObject
-	var err error
-	n.child, err = buildPlan(t, cs, int(slotIdx), depth+1)
-	if err != nil {
-		return err
+// classify fills in a value node from its Go type. Encode/description errors
+// are attached to the node rather than failing compilation: the container path
+// fails per field, so an omitted value must stay harmless.
+func (b *planBuilder) classify(n *valuePlan, t reflect.Type, fd definition.FieldDescriptor, childSlot int, depth int) error {
+	n.typ = t
+	switch t.Kind() {
+	case reflect.String:
+		n.kind = kString
+	case reflect.Int, reflect.Int32, reflect.Int64:
+		n.kind, n.size = kInt, uint8(t.Size())
+	case reflect.Int8, reflect.Int16:
+		n.kind, n.size = kInt, uint8(t.Size())
+		n.encErr = fmt.Errorf("binding: expected integer, got %s", t)
+	case reflect.Uint64:
+		n.kind, n.size = kUint, uint8(t.Size())
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32:
+		n.kind, n.size = kUint, uint8(t.Size())
+		n.encErr = fmt.Errorf("binding: expected integer, got %s", t)
+	case reflect.Float64:
+		n.kind, n.size = kFloat, 8
+	case reflect.Float32:
+		n.kind, n.size = kFloat, 4
+		n.encErr = fmt.Errorf("binding: expected number, got %s", t)
+	case reflect.Bool:
+		n.kind = kBool
+	case reflect.Slice:
+		return b.classifySlice(n, t, childSlot, depth)
+	case reflect.Struct:
+		if t == timeType {
+			n.kind = kTime
+			n.encErr = fmt.Errorf("binding: expected an object (map), got time.Time")
+			return nil
+		}
+		n.kind = kObject
+		child, err := b.build(t, childSlot, depth+1)
+		if err != nil {
+			return err
+		}
+		n.child = child
+	case reflect.Map:
+		n.kind = kRecord
+		if t.Key().Kind() != reflect.String {
+			// The container binder would panic on a non-string map key; fail
+			// the field instead of reproducing a crash.
+			n.decErr = fmt.Errorf("json: cannot decode an object into map with non-string key type %s", t)
+		}
+	case reflect.Pointer:
+		n.kind = kPtr
+		n.elemType = t.Elem()
+		elem := &valuePlan{}
+		if err := b.classify(elem, t.Elem(), fd, childSlot, depth); err != nil {
+			return err
+		}
+		n.elem = elem
+	default:
+		// interface, fixed arrays, uintptr, complex, chan, func, … all map to
+		// the schema's unknown channel. Writes normalize and serialize the
+		// dynamic value; reads bind it back through the binder's coercion.
+		n.kind = kUnknown
 	}
-	if n.child.lenFields() == 0 {
-		// An empty object child is omitted entirely by the legacy path
-		// (an empty map writes no leaves); refuse so it stays legacy.
-		return errRefused
+	return nil
+}
+
+func (b *planBuilder) classifySlice(n *valuePlan, t reflect.Type, childSlot int, depth int) error {
+	elem := t.Elem()
+	initSliceGrowth(n, elem)
+
+	switch {
+	case elem.Kind() == reflect.Uint8:
+		n.kind = kBytes
+		n.encErr = fmt.Errorf("binding: expected bytes, got []interface {}")
+		return nil
+	case elem.Kind() == reflect.Struct && elem == timeType:
+		n.kind = kArrayTime
+		return nil
+	case elem.Kind() == reflect.Struct:
+		n.kind = kArrayObject
+		child, err := b.build(elem, childSlot, depth+1)
+		if err != nil {
+			return err
+		}
+		n.child = child
+		return nil
+	case elem.Kind() == reflect.Pointer:
+		pe := elem.Elem()
+		n.elemPtr = true
+		switch pe.Kind() {
+		case reflect.Struct:
+			if pe == timeType {
+				n.kind = kArrayTime
+				return nil
+			}
+			n.kind = kArrayObject
+			child, err := b.build(pe, childSlot, depth+1)
+			if err != nil {
+				return err
+			}
+			n.child = child
+			return nil
+		case reflect.String:
+			n.kind = kArrayString
+		case reflect.Int, reflect.Int32, reflect.Int64, reflect.Int8, reflect.Int16:
+			n.kind, n.size = kArrayInt, uint8(pe.Size())
+		case reflect.Uint64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32:
+			n.kind, n.size = kArrayUint, uint8(pe.Size())
+		case reflect.Float64, reflect.Float32:
+			n.kind, n.size = kArrayFloat, uint8(pe.Size())
+		case reflect.Bool:
+			n.kind = kArrayBool
+		default:
+			n.kind = kUnknown
+		}
+		return nil
+	case elem.Kind() == reflect.Slice:
+		inner := elem.Elem()
+		if inner.Kind() == reflect.Float64 || inner.Kind() == reflect.Float32 {
+			n.kind = kGeometry
+			n.size = uint8(inner.Size())
+			return nil
+		}
+		n.kind = kUnknown
+		return nil
+	}
+
+	switch elem.Kind() {
+	case reflect.String:
+		n.kind = kArrayString
+	case reflect.Int, reflect.Int32, reflect.Int64, reflect.Int8, reflect.Int16:
+		n.kind, n.size = kArrayInt, uint8(elem.Size())
+	case reflect.Uint64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32:
+		n.kind, n.size = kArrayUint, uint8(elem.Size())
+	case reflect.Float64, reflect.Float32:
+		n.kind, n.size = kArrayFloat, uint8(elem.Size())
+	case reflect.Bool:
+		n.kind = kArrayBool
+	default:
+		// interface, fixed arrays, nested maps, uintptr, … → array unknown.
+		n.kind = kUnknown
 	}
 	return nil
 }
@@ -358,10 +590,10 @@ func offsetOf(t reflect.Type, index []int) (uintptr, error) {
 	ct := t
 	for _, i := range index {
 		if ct.Kind() != reflect.Struct {
-			return 0, errRefused
+			return 0, fmt.Errorf("json: %s: invalid field index path", t)
 		}
 		if i < 0 || i >= ct.NumField() {
-			return 0, errRefused
+			return 0, fmt.Errorf("json: %s: invalid field index %d", t, i)
 		}
 		off += ct.Field(i).Offset
 		ct = ct.Field(i).Type
@@ -369,21 +601,25 @@ func offsetOf(t reflect.Type, index []int) (uintptr, error) {
 	return off, nil
 }
 
+// zeroFunc mirrors the walker's reflect.Value.IsZero check for omitempty.
+func zeroFunc(t reflect.Type) func(unsafe.Pointer) bool {
+	return func(fp unsafe.Pointer) bool {
+		return reflect.NewAt(t, fp).Elem().IsZero()
+	}
+}
+
 // sortFields orders each level by the smallest full dotted name in each
-// subtree — the same order the legacy serializer's sort-then-group emit
-// produces (direct leaves group with their segment in dotted-sorted
-// position).
+// subtree — the same order the serializer's sort-then-group emit produces
+// (direct leaves group with their segment in dotted-sorted position).
 func sortFields(p *objPlan) {
 	sort.SliceStable(p.fields, func(i, j int) bool {
 		return subtreeMinName(&p.fields[i]) < subtreeMinName(&p.fields[j])
 	})
-	// Recurse into children after reordering (indices shifted).
 	for i := range p.fields {
 		if p.fields[i].child != nil {
 			sortFields(p.fields[i].child)
 		}
 	}
-	// Rebuild byName pointers after the sort moved nodes.
 	for i := range p.fields {
 		p.byName[p.fields[i].name] = &p.fields[i]
 	}
@@ -406,96 +642,17 @@ func subtreeMinName(n *fieldNode) string {
 	return min
 }
 
-// buildZeroChecks wires the all-leaves-zero predicate for object fields that
-// carry omitempty, mirroring reflect.Value.IsZero on the struct value.
-func buildZeroChecks(p *objPlan) error {
-	for i := range p.fields {
-		n := &p.fields[i]
-		if n.kind == kObject {
-			if err := buildZeroChecks(n.child); err != nil {
-				return err
-			}
-			if n.omitEmpty {
-				n.zeroFn = zeroCheckFor(n.child)
-			}
-		}
-	}
-	return nil
-}
+// maxSizeHintDepth bounds the buffer-size estimate's walk through pointer
+// chains. A recursive Go type reuses its in-progress plan, so the estimate must
+// not follow its own kPtr edge forever.
+const maxSizeHintDepth = 4
 
-// zeroCheckFor builds a closure reporting whether the struct at fp is zero
-// according to every leaf plan (slices: nil; strings: ""; numerics: 0;
-// bool: false; nested objects: recursive).
-func zeroCheckFor(p *objPlan) func(unsafe.Pointer) bool {
-	type leafCheck struct {
-		off uintptr
-		fn  func(unsafe.Pointer) bool
-	}
-	checks := make([]leafCheck, 0, len(p.fields))
-	for i := range p.fields {
-		n := &p.fields[i]
-		off := n.offset
-		switch n.kind {
-		case kString:
-			checks = append(checks, leafCheck{off, func(fp unsafe.Pointer) bool { return *(*string)(fp) == "" }})
-		case kInt, kUint, kFloat:
-			fn := zeroScalarCheck(n.kind, n.size)
-			checks = append(checks, leafCheck{off, fn})
-		case kBool:
-			checks = append(checks, leafCheck{off, func(fp unsafe.Pointer) bool { return !*(*bool)(fp) }})
-		case kBytes, kArrayString, kArrayInt, kArrayUint, kArrayFloat, kArrayBool, kArrayObject:
-			checks = append(checks, leafCheck{off, func(fp unsafe.Pointer) bool { return *(*unsafe.Pointer)(fp) == nil }})
-		case kObject:
-			if sub := zeroCheckFor(n.child); sub != nil {
-				checks = append(checks, leafCheck{off, sub})
-			}
-		}
-	}
-	return func(fp unsafe.Pointer) bool {
-		for _, c := range checks {
-			if !c.fn(unsafe.Pointer(uintptr(fp) + c.off)) {
-				return false
-			}
-		}
-		return true
-	}
-}
+func fieldSizeHint(n *fieldNode) int { return fieldSizeHintDepth(n, 0) }
 
-func zeroScalarCheck(kind fieldKind, size uint8) func(unsafe.Pointer) bool {
-	switch kind {
-	case kFloat:
-		switch size {
-		case 4:
-			return func(fp unsafe.Pointer) bool { return *(*float32)(fp) == 0 }
-		default:
-			return func(fp unsafe.Pointer) bool { return *(*float64)(fp) == 0 }
-		}
-	case kUint:
-		switch size {
-		case 1:
-			return func(fp unsafe.Pointer) bool { return *(*uint8)(fp) == 0 }
-		case 2:
-			return func(fp unsafe.Pointer) bool { return *(*uint16)(fp) == 0 }
-		case 4:
-			return func(fp unsafe.Pointer) bool { return *(*uint32)(fp) == 0 }
-		default:
-			return func(fp unsafe.Pointer) bool { return *(*uint64)(fp) == 0 }
-		}
-	default:
-		switch size {
-		case 1:
-			return func(fp unsafe.Pointer) bool { return *(*int8)(fp) == 0 }
-		case 2:
-			return func(fp unsafe.Pointer) bool { return *(*int16)(fp) == 0 }
-		case 4:
-			return func(fp unsafe.Pointer) bool { return *(*int32)(fp) == 0 }
-		default:
-			return func(fp unsafe.Pointer) bool { return *(*int64)(fp) == 0 }
-		}
+func fieldSizeHintDepth(n *fieldNode, depth int) int {
+	if depth >= maxSizeHintDepth {
+		return 32
 	}
-}
-
-func fieldSizeHint(n *fieldNode) int {
 	switch n.kind {
 	case kString:
 		return 48
@@ -505,10 +662,10 @@ func fieldSizeHint(n *fieldNode) int {
 		return 24
 	case kBool:
 		return 8
-	case kBytes:
-		return 32
 	case kObject:
 		return 2 + n.child.sizeHint
+	case kPtr:
+		return 8 + n.elem.sizeHintDepth(depth+1)
 	case kArrayObject:
 		return 32 + n.child.sizeHint
 	default:
@@ -516,16 +673,23 @@ func fieldSizeHint(n *fieldNode) int {
 	}
 }
 
-func (p *objPlan) lenFields() int { return len(p.fields) }
+func (n *valuePlan) sizeHint() int { return n.sizeHintDepth(0) }
 
-func containsByte(s string, c byte) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] == c {
-			return true
-		}
+func (n *valuePlan) sizeHintDepth(depth int) int {
+	if depth >= maxSizeHintDepth {
+		return 32
 	}
-	return false
+	switch n.kind {
+	case kObject:
+		return 2 + n.child.sizeHint
+	case kPtr:
+		return 8 + n.elem.sizeHintDepth(depth+1)
+	default:
+		return 32
+	}
 }
+
+func (p *objPlan) lenFields() int { return len(p.fields) }
 
 // appendKeyLit appends the escaped `"name":` key literal.
 func appendKeyLit(dst []byte, name string) []byte {
