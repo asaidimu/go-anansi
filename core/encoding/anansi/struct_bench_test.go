@@ -314,7 +314,7 @@ func BenchmarkJSONUnmarshal(b *testing.B) {
 
 // BenchmarkDocumentPathMarshal measures the pre-refactor flow for comparison:
 // a document pool whose schema is enriched with _id_/_metadata_, FromStruct's
-// identity/metadata/checksum bookkeeping, and ToAnansi serialization. The gap
+// identity/metadata/checksum bookkeeping, and binary serialization. The gap
 // to BenchmarkAnansi/marshal is the cost of the document model on a pure
 // serialization path.
 func BenchmarkDocumentPathMarshal(b *testing.B) {
@@ -346,7 +346,7 @@ func BenchmarkDocumentPathMarshal(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			if _, err := doc.ToAnansi(0x0100); err != nil {
+			if _, err := anansi.Marshal(doc); err != nil {
 				b.Fatal(err)
 			}
 			smallPool.Release(doc)
@@ -359,7 +359,7 @@ func BenchmarkDocumentPathMarshal(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			if _, err := doc.ToAnansi(0x0100); err != nil {
+			if _, err := anansi.Marshal(doc); err != nil {
 				b.Fatal(err)
 			}
 			largePool.Release(doc)

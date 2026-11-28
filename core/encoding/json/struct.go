@@ -1,10 +1,13 @@
 // Package json implements the schema-driven JSON codec over
 // *container.DataContainer typed slots and anansi-tagged structs. Marshal and
-// Unmarshal accept either data structure:
+// Unmarshal accept either data structure, plus documents that expose a
+// schema-stamped container or the standard json.Marshaler/Unmarshaler hooks:
 //
 //   - a *container.DataContainer stamped with a schema ref encodes and decodes
 //     its typed slots directly (no intermediate maps, keys ordered by field
 //     name);
+//   - a document value implementing json.Marshaler/Unmarshaler is delegated to
+//     those hooks, which decode into its stamped container;
 //   - an anansi-tagged struct derives and caches a compiled schema and a
 //     per-type plan (plan.go) on first use. The plan is the struct path's only
 //     implementation: it encodes and decodes fields directly, with no
@@ -30,13 +33,16 @@ import (
 	"github.com/asaidimu/go-anansi/v8/core/schema"
 )
 
-// Marshal serializes v to schema-driven JSON. v is either a
-// *container.DataContainer stamped with a schema ref or an anansi-tagged struct
-// (or pointer to one). Structs encode through their cached type plan, which is
-// byte-identical to the container serializer.
+// Marshal serializes v to schema-driven JSON. v may be a schema-stamped
+// *container.DataContainer, a value implementing json.Marshaler (such as a
+// document), or an anansi-tagged struct/pointer. Structs encode through their
+// cached type plan, which is byte-identical to the container serializer.
 func Marshal(v any) ([]byte, error) {
 	if c, ok := v.(*container.DataContainer); ok {
 		return marshalContainer(c)
+	}
+	if m, ok := v.(interface{ MarshalJSON() ([]byte, error) }); ok {
+		return m.MarshalJSON()
 	}
 	t := structTypeOf(v)
 	if t == nil {
@@ -68,6 +74,13 @@ func MarshalAppend(dst []byte, v any) ([]byte, error) {
 		}
 		return append(dst, out...), nil
 	}
+	if m, ok := v.(interface{ MarshalJSON() ([]byte, error) }); ok {
+		out, err := m.MarshalJSON()
+		if err != nil {
+			return dst, err
+		}
+		return append(dst, out...), nil
+	}
 	t := structTypeOf(v)
 	if t == nil {
 		return dst, fmt.Errorf("json: value must be a struct or *container.DataContainer, got %T", v)
@@ -79,14 +92,18 @@ func MarshalAppend(dst []byte, v any) ([]byte, error) {
 	return marshalAppendPlan(dst, e.root, v)
 }
 
-// Unmarshal parses schema-driven JSON into v. v is either a
-// *container.DataContainer stamped with a schema ref or a non-nil pointer to
-// an anansi-tagged struct. Structs decode through their cached type plan.
-// Fields absent from the payload keep their zero values. Decoding never aliases
-// the input buffer: strings are fresh copies on both paths.
+// Unmarshal parses schema-driven JSON into v. v may be a schema-stamped
+// *container.DataContainer, a value implementing json.Unmarshaler (such as a
+// document), or a non-nil pointer to an anansi-tagged struct. Structs decode
+// through their cached type plan. Fields absent from the payload keep their
+// zero values. Decoding never aliases the input buffer: strings are fresh
+// copies on both paths.
 func Unmarshal(data []byte, v any) error {
 	if c, ok := v.(*container.DataContainer); ok {
 		return unmarshalContainer(data, c)
+	}
+	if u, ok := v.(interface{ UnmarshalJSON([]byte) error }); ok {
+		return u.UnmarshalJSON(data)
 	}
 	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() || rv.Elem().Kind() != reflect.Struct {

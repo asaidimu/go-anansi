@@ -6,6 +6,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/asaidimu/go-anansi/v8/core/data"
+	canansi "github.com/asaidimu/go-anansi/v8/core/encoding/anansi"
+	cjson "github.com/asaidimu/go-anansi/v8/core/encoding/json"
 	"github.com/asaidimu/go-anansi/v8/core/schema/definition"
 )
 
@@ -196,26 +198,58 @@ func TestDocument_ReleaseSatisfiesDocumenter(t *testing.T) {
 	var _ data.Documenter = (*Document)(nil)
 }
 
-func TestDocument_FromJSONGeneratesIDWhenAbsent(t *testing.T) {
+func TestDocument_UnmarshalJSONGeneratesIDWhenAbsent(t *testing.T) {
 	col := newTestCollection(t)
-	d, err := col.FromJSON([]byte(`{"id":"user-1"}`))
+	d, err := col.New()
 	require.NoError(t, err)
+	require.NoError(t, cjson.Unmarshal([]byte(`{"id":"user-1"}`), d))
 	require.Len(t, d.ID(), 32)
 	require.True(t, isValidID(d.ID()))
 }
 
-func TestDocument_FromJSONHonorsValidID(t *testing.T) {
+func TestDocument_UnmarshalJSONHonorsValidID(t *testing.T) {
 	col := newTestCollection(t)
 	const id = "019fc29f444b736986075644a478fb92"
-	d, err := col.FromJSON([]byte(`{"_id_":"` + id + `","id":"user-1"}`))
+	d, err := col.New()
 	require.NoError(t, err)
+	require.NoError(t, cjson.Unmarshal([]byte(`{"_id_":"`+id+`","id":"user-1"}`), d))
 	require.Equal(t, id, d.ID())
 }
 
-func TestDocument_FromJSONReplacesInvalidID(t *testing.T) {
+func TestDocument_UnmarshalJSONReplacesInvalidID(t *testing.T) {
 	col := newTestCollection(t)
-	d, err := col.FromJSON([]byte(`{"_id_":"not-a-uuid","id":"user-1"}`))
+	d, err := col.New()
 	require.NoError(t, err)
+	require.NoError(t, cjson.Unmarshal([]byte(`{"_id_":"not-a-uuid","id":"user-1"}`), d))
 	require.Len(t, d.ID(), 32)
 	require.True(t, isValidID(d.ID()))
+}
+
+func TestDocument_UnmarshalJSONReappliesOptions(t *testing.T) {
+	col := newTestCollection(t)
+	const optionID = "019fc29f444b736986075644a478fb93"
+	const payloadID = "019fc29f444b736986075644a478fb92"
+	d, err := col.New(
+		WithID(optionID),
+		WithMetadata(map[string]any{"version": 42}),
+	)
+	require.NoError(t, err)
+	require.NoError(t, cjson.Unmarshal([]byte(`{"_id_":"`+payloadID+`","_metadata_":{"version":1,"created":"1","updated":"1","checksum":"payload"},"id":"user-1"}`), d))
+	require.Equal(t, optionID, d.ID())
+	require.EqualValues(t, 42, d.Metadata()["version"])
+}
+
+func TestDocument_UnmarshalBinaryReappliesOptions(t *testing.T) {
+	col := newTestCollection(t)
+	const optionID = "019fc29f444b736986075644a478fb93"
+	const payloadID = "019fc29f444b736986075644a478fb92"
+	source, err := col.New(WithID(payloadID))
+	require.NoError(t, err)
+	wire, err := canansi.Marshal(source)
+	require.NoError(t, err)
+
+	d, err := col.New(WithID(optionID))
+	require.NoError(t, err)
+	require.NoError(t, canansi.Unmarshal(wire, d))
+	require.Equal(t, optionID, d.ID())
 }

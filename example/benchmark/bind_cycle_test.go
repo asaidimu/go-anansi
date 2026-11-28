@@ -1,7 +1,7 @@
 // Package main: BenchmarkBindCycle measures the generated-code user path
 // through the document lifecycle, end to end, on a real backend:
 //
-//	JSON bytes -> orders.FromJSON (custom codec into a pooled container)
+//	JSON bytes -> json.Unmarshal (custom codec into a pooled container)
 //	-> doc.BindTo(&order)      (bind container -> typed struct)
 //	-> orders.FromStruct       (bind struct -> container)
 //	-> orders.CreateOne        (persist)
@@ -30,6 +30,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/asaidimu/go-anansi/v8/core/data"
+	cjson "github.com/asaidimu/go-anansi/v8/core/encoding/json"
 	"github.com/asaidimu/go-anansi/v8/core/persistence/persistence"
 	"github.com/asaidimu/go-anansi/v8/core/query"
 	"github.com/asaidimu/go-anansi/v8/core/query/native"
@@ -147,8 +148,11 @@ func newBindEnv(tb testing.TB, nLines, warm int) *bindEnv {
 	env := &bindEnv{ctx: ctx, orders: orders}
 	payload := buildOrderPayload(nLines)
 	for i := 0; i < warm; i++ {
-		doc, err := orders.FromJSON(payload)
+		doc, err := orders.New()
 		if err != nil {
+			tb.Fatal(err)
+		}
+		if err := cjson.Unmarshal(payload, doc); err != nil {
 			tb.Fatal(err)
 		}
 		res, err := orders.CreateOne(ctx, doc)
@@ -175,8 +179,11 @@ func idFilter(id string) *query.QueryFilter {
 // delete again so the store stays seeded-sized.
 func (env *bindEnv) cycle(b *testing.B, payload []byte) {
 	b.Helper()
-	doc, err := env.orders.FromJSON(payload)
+	doc, err := env.orders.New()
 	if err != nil {
+		b.Fatal(err)
+	}
+	if err := cjson.Unmarshal(payload, doc); err != nil {
 		b.Fatal(err)
 	}
 	var order schemas.Order
@@ -226,8 +233,11 @@ func BenchmarkBindCycle(b *testing.B) {
 // to the pool.
 func (env *bindEnv) cycleTyped(b *testing.B, payload []byte) {
 	b.Helper()
-	doc, err := env.orders.FromJSON(payload)
+	doc, err := env.orders.New()
 	if err != nil {
+		b.Fatal(err)
+	}
+	if err := cjson.Unmarshal(payload, doc); err != nil {
 		b.Fatal(err)
 	}
 	var order schemas.Order
@@ -282,8 +292,11 @@ func TestBindCycle(t *testing.T) {
 	env := newBindEnv(t, 3, 0)
 	payload := buildOrderPayload(3)
 
-	doc, err := env.orders.FromJSON(payload)
+	doc, err := env.orders.New()
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cjson.Unmarshal(payload, doc); err != nil {
 		t.Fatal(err)
 	}
 	var order schemas.Order

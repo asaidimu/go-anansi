@@ -7,8 +7,6 @@ import (
 
 	"github.com/asaidimu/go-anansi/v8/core/container"
 	"github.com/asaidimu/go-anansi/v8/core/data"
-	canansi "github.com/asaidimu/go-anansi/v8/core/encoding/anansi"
-	cjson "github.com/asaidimu/go-anansi/v8/core/encoding/json"
 	"github.com/asaidimu/go-anansi/v8/core/schema"
 	"github.com/asaidimu/go-anansi/v8/core/schema/definition"
 )
@@ -160,79 +158,6 @@ func (c *DocumentPool) newDocument() (*Document, error) {
 	}, nil
 }
 
-// FromJSON decodes a serialized document into a pooled, schema-bound document
-// via the custom codec. A valid _id_ decoded from the payload is honored;
-// otherwise one is generated — the document factory is the only component that
-// generates _id_. Like the other full-document builders, FromJSON completes
-// identity metadata defaults and computes the checksum.
-func (c *DocumentPool) FromJSON(data []byte, opts ...Option) (*Document, error) {
-	d, err := c.newDocument()
-	if err != nil {
-		return nil, err
-	}
-	if err := cjson.Unmarshal(data, d.c); err != nil {
-		c.Release(d)
-		return nil, err
-	}
-	for _, o := range opts {
-		o(d)
-	}
-	if d.ID() == "" || !isValidID(d.ID()) {
-		d.setID(newUUID())
-	}
-	d.ensureMetadataDefaults()
-	if err := d.finalizeMetadata(); err != nil {
-		c.Release(d)
-		return nil, err
-	}
-	return d, nil
-}
-
-// MustFromJSON is FromJSON but panics on error.
-func (c *DocumentPool) MustFromJSON(data []byte, opts ...Option) *Document {
-	d, err := c.FromJSON(data, opts...)
-	if err != nil {
-		panic(err)
-	}
-	return d
-}
-
-// FromAnansi decodes an Anansi binary wire format packet (core/encoding/anansi)
-// into a pooled, schema-bound document, mirroring FromJSON. A valid _id_
-// decoded from the payload is honored; otherwise one is generated, and
-// identity metadata defaults/checksum are completed exactly as FromJSON does.
-func (c *DocumentPool) FromAnansi(data []byte, opts ...Option) (*Document, error) {
-	d, err := c.newDocument()
-	if err != nil {
-		return nil, err
-	}
-	if err := canansi.Unmarshal(data, d.c); err != nil {
-		c.Release(d)
-		return nil, err
-	}
-	for _, o := range opts {
-		o(d)
-	}
-	if d.ID() == "" || !isValidID(d.ID()) {
-		d.setID(newUUID())
-	}
-	d.ensureMetadataDefaults()
-	if err := d.finalizeMetadata(); err != nil {
-		c.Release(d)
-		return nil, err
-	}
-	return d, nil
-}
-
-// MustFromAnansi is FromAnansi but panics on error.
-func (c *DocumentPool) MustFromAnansi(data []byte, opts ...Option) *Document {
-	d, err := c.FromAnansi(data, opts...)
-	if err != nil {
-		panic(err)
-	}
-	return d
-}
-
 // ============================================================================
 // Full Documents
 // ============================================================================
@@ -247,9 +172,8 @@ func (c *DocumentPool) New(opts ...Option) (*Document, error) {
 		return nil, err
 	}
 	d.setID(newUUID())
-	for _, o := range opts {
-		o(d)
-	}
+	d.opts = cloneOptions(opts)
+	d.applyOptions()
 	d.ensureMetadataDefaults()
 	if err := d.finalizeMetadata(); err != nil {
 		return nil, err

@@ -22,6 +22,7 @@ func (d *Document) Normalize() data.Documenter {
 		c:    newContainerFor(d),
 		pool: d.pool,
 		ctx:  d.ctx,
+		opts: cloneOptions(d.opts),
 	}
 	for k, v := range stripNestedMetadata(d.Data()).(map[string]any) {
 		_ = out.Set(k, v)

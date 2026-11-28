@@ -2,6 +2,7 @@ package anansi
 
 import (
 	"context"
+	"encoding"
 	"fmt"
 	"reflect"
 
@@ -21,11 +22,18 @@ const WireVersion uint16 = 0x0100
 //     path) serializes its typed slots; the packet version defaults to
 //     WireVersion and can be overridden with WithVersion. Nested children and
 //     views are not standalone packets, so they are rejected;
+//   - a value implementing encoding.BinaryMarshaler (such as a document) is
+//     delegated to that hook, which writes its stamped container. Format
+//     options are not forwarded to such values; use
+//     anansi.Marshal(v.AsContainer(), opts...) when options are required;
 //   - an anansi-tagged struct (or pointer to one) derives its schema from the
 //     Go type on first use and caches it for the process lifetime.
 func Marshal(v any, opts ...EncodeOption) ([]byte, error) {
 	if c, ok := v.(*container.DataContainer); ok {
 		return marshalContainer(c, opts...)
+	}
+	if m, ok := v.(encoding.BinaryMarshaler); ok {
+		return m.MarshalBinary()
 	}
 	pool, err := poolFor(v)
 	if err != nil {
@@ -44,6 +52,8 @@ func Marshal(v any, opts ...EncodeOption) ([]byte, error) {
 //   - a root *container.DataContainer stamped with a schema ref (slot 0, no
 //     path) decodes into its typed slots, sourcing nested element containers
 //     from the ref's factory;
+//   - a value implementing encoding.BinaryUnmarshaler (such as a document) is
+//     delegated to that hook, which decodes its stamped container;
 //   - a non-nil pointer to an anansi-tagged struct whose shape matches the
 //     schema Marshal derived. Fields absent from the packet keep their zero
 //     values. Decoding copies strings out of the packet backing
@@ -52,6 +62,9 @@ func Marshal(v any, opts ...EncodeOption) ([]byte, error) {
 func Unmarshal(data []byte, v any, opts ...DecodeOption) error {
 	if c, ok := v.(*container.DataContainer); ok {
 		return unmarshalContainer(data, c, opts...)
+	}
+	if u, ok := v.(encoding.BinaryUnmarshaler); ok {
+		return u.UnmarshalBinary(data)
 	}
 	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() || rv.Elem().Kind() != reflect.Struct {

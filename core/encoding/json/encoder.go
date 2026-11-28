@@ -14,10 +14,14 @@ import (
 	"unsafe"
 
 	"github.com/asaidimu/go-anansi/v8/core/container"
+	"github.com/asaidimu/go-anansi/v8/core/schema/binding"
 	"github.com/asaidimu/go-anansi/v8/core/schema/definition"
 )
 
-const maxPooledBufferSize = 64 * 1024
+const (
+	maxPooledBufferSize = 64 * 1024
+	rootSlot            = uint8(0)
+)
 
 var bufferPool = sync.Pool{
 	New: func() any {
@@ -98,6 +102,60 @@ func SerializeJSONPrefixString(cs *definition.CompiledSchema, doc *container.Dat
 	res := string(buf.Bytes())
 	recycleBuffer(buf)
 	return res, nil
+}
+
+// SerializeField serializes one field of a schema-stamped container directly
+// from its typed slots. present is false when the field is absent, so callers
+// can bind SQL NULL instead of a serialized "null". Views and nested
+// containers are not addressable as standalone documents and are rejected.
+func SerializeField(c *container.DataContainer, path string) (string, bool, error) {
+	r, err := containerRef(c)
+	if err != nil {
+		return "", false, err
+	}
+	if r.Slot != rootSlot || len(r.Path) != 0 {
+		return "", false, fmt.Errorf("json: field serialization requires a root container")
+	}
+	if path == "" {
+		return "", false, fmt.Errorf("json: empty field path")
+	}
+
+	segments := strings.Split(path, ".")
+	rp := make(definition.ResolvedPath, 0, len(segments))
+	slotIdx := rootSlot
+	var fd definition.FieldDescriptor
+	for i, segment := range segments {
+		step, desc, err := r.CS.ResolveFieldStep(slotIdx, segment)
+		if err != nil {
+			return "", false, fmt.Errorf("json: field %q: %w", path, err)
+		}
+		rp = append(rp, step)
+		fd = desc
+		if i == len(segments)-1 {
+			break
+		}
+		if fd.Terminal() || fd.ChildSchemaIdx() == definition.FdNoChild {
+			return "", false, fmt.Errorf("json: field %q: terminal field cannot be descended into", path)
+		}
+		slotIdx = fd.ChildSchemaIdx()
+	}
+
+	present, err := binding.Present(r.CS, c, fd, rp)
+	if err != nil {
+		return "", false, err
+	}
+	if !present {
+		return "", false, nil
+	}
+
+	s, err := SerializeJSONPrefixString(r.CS, c, path)
+	if err != nil {
+		return "", false, err
+	}
+	if s == "null" {
+		return "", false, nil
+	}
+	return s, true, nil
 }
 
 func serializePrefixBuf(cs *definition.CompiledSchema, doc *container.DataContainer, path string) (*bytes.Buffer, error) {
@@ -423,7 +481,7 @@ func writeValue(cs *definition.CompiledSchema, slot func(container.DataType, ...
 // joinPrefix(prefix,"payload") — unbounded prefix growth, one '{' and a sort
 // per level, RSS to OOM within seconds. Triggered by any document containing
 // a populated array<object> field reaching this encoder (e.g. metadata
-// checksum finalization inside DocumentPool.FromJSON). Known limitation of
+// checksum finalization during document JSON decoding). Known limitation of
 // the slot-local naming: object-typed MEMBERS inside array children emit
 // flattened rather than nested; no crash, fix upstream when needed. Elements are containers keyed by the CHILD schema slot's
 // fields, so each element is emitted via writeObjectAt against that slot —

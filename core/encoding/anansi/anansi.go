@@ -56,12 +56,13 @@ const rootSlot uint8 = 0
 //     Name() string
 // }
 // this native loop is not easily discoverable:
-// factory := document.NewPool(cs, nil)  // check NewPool signature
-// doc := factory.FromStruct(msg)        // struct → container
-// wire := doc.ToAnansi(0)            // container → anansi binary
+// pool, _ := document.NewDocumentPool(schema)
+// doc, _ := pool.FromStruct(msg)          // struct → document
+// wire, _ := anansi.Marshal(doc)          // document → anansi binary
 //
-// doc2 := factory.FromAnansi(wire)      // anansi binary → container (or factory.New + UnmarshalAnansi)
-// doc2.BindTo(&msg)                  // container → struct
+// doc2, _ := pool.New()                   // fresh document
+// _ = anansi.Unmarshal(wire, doc2)        // anansi binary → document
+// _ = doc2.BindTo(&msg)                   // document → struct
 
 // SerializeAnansi encodes doc (bound to schema slot 0 of cs) as a complete
 // Anansi packet, automatically selecting Dense or Sparse framing per the

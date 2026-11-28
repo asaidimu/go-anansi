@@ -16,7 +16,7 @@
 //
 //	ANANSI_ENV=development go test ./tests/benchmark/ -bench=BenchmarkPipeline -benchmem
 //
-// Parse always goes through DocumentPool.FromJSON (the custom codec): payloads
+// Parse always goes through json.Unmarshal (the custom codec): payloads
 // carry no _id_, and the document factory generates it, so identity is never
 // produced anywhere else in the pipeline.
 package benchmark
@@ -35,6 +35,7 @@ import (
 
 	"github.com/asaidimu/go-anansi/v8/core/data"
 	"github.com/asaidimu/go-anansi/v8/core/document"
+	cjson "github.com/asaidimu/go-anansi/v8/core/encoding/json"
 	"github.com/asaidimu/go-anansi/v8/core/persistence/base"
 	"github.com/asaidimu/go-anansi/v8/core/persistence/persistence"
 	"github.com/asaidimu/go-anansi/v8/core/query"
@@ -211,8 +212,11 @@ func newEnv(b *testing.B, nLines, warm int) *benchEnv {
 	env := &benchEnv{ctx: ctx, pool: pool, coll: coll}
 	payload := buildOrder("ORD-SEED", nLines)
 	for i := 0; i < warm; i++ {
-		doc, err := pool.FromJSON(payload)
+		doc, err := pool.New()
 		if err != nil {
+			b.Fatal(err)
+		}
+		if err := cjson.Unmarshal(payload, doc); err != nil {
 			b.Fatal(err)
 		}
 		res, err := coll.CreateMany(ctx, []data.Documenter{doc})
@@ -230,8 +234,11 @@ func newEnv(b *testing.B, nLines, warm int) *benchEnv {
 
 func (env *benchEnv) parse(b *testing.B, payload []byte) *document.Document {
 	b.Helper()
-	doc, err := env.pool.FromJSON(payload)
+	doc, err := env.pool.New()
 	if err != nil {
+		b.Fatal(err)
+	}
+	if err := cjson.Unmarshal(payload, doc); err != nil {
 		b.Fatal(err)
 	}
 	return doc

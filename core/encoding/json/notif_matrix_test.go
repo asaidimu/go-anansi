@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/asaidimu/go-anansi/v8/core/document"
+	cjson "github.com/asaidimu/go-anansi/v8/core/encoding/json"
 )
 
 // TestChildEntryNames decodes the actions payload and resolves entry names the
@@ -29,8 +30,11 @@ func TestDecode_GeneratedNotifSchema(t *testing.T) {
 	}
 	for name, doc := range variants {
 		t.Run(name, func(t *testing.T) {
-			d, err := pool.FromJSON([]byte(doc))
+			d, err := pool.New()
 			if err != nil {
+				t.Fatalf("new document: %v", err)
+			}
+			if err := cjson.Unmarshal([]byte(doc), d); err != nil {
 				t.Fatalf("decode %s: %v", name, err)
 			}
 			m := d.ToMap()
@@ -47,7 +51,7 @@ func TestDecode_GeneratedNotifSchema(t *testing.T) {
 // TestEncode_ArrayObjectElements pins the writeChildren fix: serializing a
 // document whose array<object> field has content must terminate and emit one
 // object per element keyed by the child schema's field names. Before the fix,
-// metadata finalization inside pool.FromJSON recursed emitObject forever on
+// metadata finalization inside document JSON decoding recursed emitObject forever on
 // this shape (unbounded prefix growth), OOM-ing the process.
 func TestEncode_ArrayObjectElements(t *testing.T) {
 	raw, err := os.ReadFile("testdata/notif_input_schema.json")
@@ -58,8 +62,11 @@ func TestEncode_ArrayObjectElements(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}
-	d, err := pool.FromJSON([]byte(`{"payload":{"user_id":"u","subject":"s","actions":[{"label":"L","url":"https://x.com"}]}}`))
+	d, err := pool.New()
 	if err != nil {
+		t.Fatalf("new document: %v", err)
+	}
+	if err := cjson.Unmarshal([]byte(`{"payload":{"user_id":"u","subject":"s","actions":[{"label":"L","url":"https://x.com"}]}}`), d); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
 	m := d.ToMap()

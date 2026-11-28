@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/asaidimu/go-anansi/v8/core/common"
-	"github.com/asaidimu/go-anansi/v8/core/data"
 	"github.com/asaidimu/go-anansi/v8/core/container"
+	"github.com/asaidimu/go-anansi/v8/core/data"
 	canansi "github.com/asaidimu/go-anansi/v8/core/encoding/anansi"
 	cjson "github.com/asaidimu/go-anansi/v8/core/encoding/json"
 	"github.com/asaidimu/go-anansi/v8/core/schema/definition"
@@ -92,6 +92,11 @@ type Document struct {
 	// reads it is the collection's schema; for joins/projections it is the
 	// derived schema from SchemaFromQuery.
 	effectiveSchema *definition.Schema
+
+	// opts are the construction options. Codec unmarshaling re-applies them
+	// after decoding so options keep precedence over payload system fields,
+	// exactly as the removed pool JSON/binary constructors did.
+	opts []Option
 }
 
 // ============================================================================
@@ -100,6 +105,28 @@ type Document struct {
 
 // Option configures a Document at construction time.
 type Option func(*Document)
+
+// applyOptions re-applies construction options after a codec decode. Options
+// are supplied to pool.New (or another builder) before the payload is decoded;
+// replaying them here preserves their precedence over payload system fields.
+func (d *Document) applyOptions() {
+	if d == nil {
+		return
+	}
+	for _, o := range d.opts {
+		if o != nil {
+			o(d)
+		}
+	}
+}
+
+// cloneOptions copies the construction options onto a derived document.
+func cloneOptions(opts []Option) []Option {
+	if len(opts) == 0 {
+		return nil
+	}
+	return append([]Option(nil), opts...)
+}
 
 // WithContext sets the document's context.
 func WithContext(ctx context.Context) Option {
@@ -643,6 +670,16 @@ func (d *Document) Data() map[string]any {
 // Serialization
 // ============================================================================
 
+// AsContainer exposes the schema-stamped container backing d. Codecs use it
+// to accept documents directly; callers must not retain the container past
+// d.Release.
+func (d *Document) AsContainer() *container.DataContainer {
+	if d == nil {
+		return nil
+	}
+	return d.c
+}
+
 // MarshalJSON implements json.Marshaler via the custom schema-driven codec.
 // Root documents serialize directly from the container (keys ordered by field
 // name); views and record views fall back to map materialization.
@@ -659,74 +696,11 @@ func (d *Document) MarshalJSON() ([]byte, error) {
 	return cjson.Marshal(d.c)
 }
 
-// SerializeField serializes the value at a dotted path directly from the
-// container's typed slots — no intermediate map materialization — using the
-// schema-driven stream serializer. Record views fall back to marshaling the
-// materialized value. An absent path serializes as "null".
-func (d *Document) SerializeField(path string) (string, error) {
-	if d == nil {
-		return "null", nil
-	}
-	if d.isRecord() || len(d.prefix) > 0 {
-		v, err := d.Get(path)
-		if err != nil {
-			return "null", nil
-		}
-		b, err := json.Marshal(v)
-		if err != nil {
-			return "", err
-		}
-		return string(b), nil
-	}
-	return cjson.SerializeJSONPrefixString(d.cs, d.c, path)
-}
-
-// SerializeFieldString serializes the value at a dotted path directly from the
-// container, reporting present=false when the field is absent so callers can
-// store SQL NULL instead of a serialized "null".
-func (d *Document) SerializeFieldString(path string) (string, bool, error) {
-	if d == nil {
-		return "null", false, nil
-	}
-	if d.isRecord() || len(d.prefix) > 0 {
-		v, err := d.Get(path)
-		if err != nil {
-			return "", false, nil
-		}
-		b, err := json.Marshal(v)
-		if err != nil {
-			return "", false, err
-		}
-		return string(b), true, nil
-	}
-	rp, fd, err := d.resolvePath(path)
-	if err != nil {
-		return "", false, nil
-	}
-	if !fd.Terminal() && fd.ChildSchemaIdx() != definition.FdNoChild {
-		present, err := present(d.cs, d.c, fd, rp)
-		if err != nil {
-			return "", false, err
-		}
-		if !present {
-			return "", false, nil
-		}
-	}
-	s, err := cjson.SerializeJSONPrefixString(d.cs, d.c, path)
-	if err != nil {
-		return "", false, err
-	}
-	if s == "null" {
-		return "", false, nil
-	}
-	return s, true, nil
-}
-
 // UnmarshalJSON implements json.Unmarshaler. The receiver must already be
-// bound to a Collection — documents are only ever constructed through a
-// Collection, which supplies the compiled schema — so the input is decoded
-// into its container via the custom codec, then identity metadata defaults are
-// completed and the checksum computed.
+// bound to a schema — documents are only ever constructed through a
+// DocumentPool, which supplies that schema — so the input is decoded into its
+// container via the codec. Identity defaults and the checksum are completed
+// afterwards, matching the full-document builders.
 func (d *Document) UnmarshalJSON(data []byte) error {
 	if d == nil {
 		return fmt.Errorf("document: cannot unmarshal into a nil document")
@@ -737,33 +711,31 @@ func (d *Document) UnmarshalJSON(data []byte) error {
 	if err := cjson.Unmarshal(data, d.c); err != nil {
 		return err
 	}
+	d.applyOptions()
+	if d.ID() == "" || !isValidID(d.ID()) {
+		d.setID(newUUID())
+	}
 	d.ensureMetadataDefaults()
 	return d.finalizeMetadata()
 }
 
-// ToAnansi serializes the document via the Anansi binary wire format codec
-// (core/encoding/anansi), mirroring MarshalJSON. Root documents encode
-// directly from the container; views and record views are not backed by a
-// single addressable container, so ToAnansi is unsupported for them (use
-// MarshalJSON/ToMap instead). fullVersion is the schema version to embed in
-// the packet header (see core/encoding/anansi's package doc); callers
-// without a schema version registry can pass 0.
-func (d *Document) ToAnansi(fullVersion uint16) ([]byte, error) {
+// MarshalBinary implements encoding.BinaryMarshaler via the Anansi codec.
+// Only root documents are standalone packets; views and record views are not
+// addressable by a single schema ref. Callers needing wire options can use
+// anansi.Marshal(d.AsContainer(), opts...).
+func (d *Document) MarshalBinary() ([]byte, error) {
 	if d == nil {
-		return nil, fmt.Errorf("document: cannot serialize a nil document")
+		return nil, fmt.Errorf("document: cannot marshal a nil document")
 	}
 	if d.isRecord() || len(d.prefix) > 0 {
-		return nil, fmt.Errorf("document: ToAnansi is only supported on root documents, not record or nested views")
+		return nil, fmt.Errorf("document: binary encoding is only supported on root documents")
 	}
-	return canansi.Marshal(d.c, canansi.WithVersion(fullVersion))
+	return canansi.Marshal(d.c)
 }
 
-// UnmarshalAnansi decodes an Anansi binary wire format packet (as produced
-// by ToAnansi) into the receiver, mirroring UnmarshalJSON: the receiver must
-// already be bound to a Collection (constructed via a DocumentPool), after
-// which identity metadata defaults are completed and the checksum
-// recomputed.
-func (d *Document) UnmarshalAnansi(data []byte) error {
+// UnmarshalBinary implements encoding.BinaryUnmarshaler via the Anansi codec.
+// It mirrors UnmarshalJSON, including identity and checksum finalization.
+func (d *Document) UnmarshalBinary(data []byte) error {
 	if d == nil {
 		return fmt.Errorf("document: cannot unmarshal into a nil document")
 	}
@@ -772,6 +744,10 @@ func (d *Document) UnmarshalAnansi(data []byte) error {
 	}
 	if err := canansi.Unmarshal(data, d.c); err != nil {
 		return err
+	}
+	d.applyOptions()
+	if d.ID() == "" || !isValidID(d.ID()) {
+		d.setID(newUUID())
 	}
 	d.ensureMetadataDefaults()
 	return d.finalizeMetadata()
@@ -809,6 +785,7 @@ func (d *Document) Clone() data.Documenter {
 		ctx:     d.ctx,
 		prefix:  append(definition.ResolvedPath(nil), d.prefix...),
 		slotIdx: d.slotIdx,
+		opts:    cloneOptions(d.opts),
 	}
 }
 
@@ -827,6 +804,7 @@ func (d *Document) StripMetadata() data.Documenter {
 		ctx:     d.ctx,
 		prefix:  append(definition.ResolvedPath(nil), d.prefix...),
 		slotIdx: d.slotIdx,
+		opts:    cloneOptions(d.opts),
 	}
 	if err := out.clearMetadata(); err != nil {
 		return out

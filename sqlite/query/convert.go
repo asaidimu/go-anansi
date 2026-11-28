@@ -6,6 +6,7 @@ import (
 
 	"github.com/asaidimu/go-anansi/v8/core/data"
 	"github.com/asaidimu/go-anansi/v8/core/document"
+	cjson "github.com/asaidimu/go-anansi/v8/core/encoding/json"
 	"github.com/asaidimu/go-anansi/v8/core/schema/definition"
 	"github.com/asaidimu/go-anansi/v8/core/utils"
 )
@@ -23,7 +24,7 @@ func toSQLiteValue(fieldDef *definition.Field, value any, doc data.Documenter) (
 			return s, nil
 		}
 		if d, ok := doc.(*document.Document); ok {
-			s, present, err := d.SerializeFieldString(string(fieldDef.Name))
+			s, present, err := cjson.SerializeField(d.AsContainer(), string(fieldDef.Name))
 			if err != nil {
 				return nil, ErrConvertMarshalFieldFailed.WithCause(fmt.Errorf("failed to serialize field '%s': %w", fieldDef.Name, err))
 			}
