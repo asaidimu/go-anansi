@@ -1,0 +1,29 @@
+{
+  "skill_name": "anansi-ts",
+  "evals": [
+    {
+      "id": 0,
+      "name": "builder-typed-schema",
+      "prompt": "I'm working in a TypeScript app that imports @asaidimu/anansi. Define a `Product` schema with a required string `id`, a required number `price`, an optional string `note`, and a required object `shipping` containing a required `city` (string, default \"Nairobi\") and an optional `zip`. I want the inferred TypeScript document type from the builder, and I need the schema checked against the meta-schema. Show the exact code and explain why InferType goes before .build().",
+      "expected_output": "Code using s.define, `s.object().named(\"shipping\").fields({...})`, passing the shipping builder directly as a field, field modifiers (.required/.default), `type Product = InferType<typeof productBuilder>`, `.build()`, and `await SchemaValidator.validate(schema)`. Explanation mentions that .build() widens to SchemaDefinition so inference must happen on the builder (or a satisfies-built schema).",
+      "files": [],
+      "assertions": []
+    },
+    {
+      "id": 1,
+      "name": "hydrate-and-validate",
+      "prompt": "In my TS API handler I have an Anansi schema JSON string sent by the server. I need to turn a partial incoming document into a complete one using field defaults, scaffold a blank form with type-zero values, list which fields are required (including nested ones), and then validate the result strictly and as a PATCH. How should I do this with SchemaUtil and the validator? Note anything about null and nested objects that could surprise me.",
+      "expected_output": "Uses `new SchemaUtil(jsonText)` (or static hydrate), `hydrate`, `empty`, `required`, `await util.validate(doc)`, and `DocumentValidator.create(schema, ...).validatePartial(...)`. Mentions that only undefined keys are filled, explicit null survives, missing object keys are not created, and validation is async.",
+      "files": [],
+      "assertions": []
+    },
+    {
+      "id": 2,
+      "name": "custom-predicate-and-standard-schema",
+      "prompt": "Our Anansi schema has a cross-field constraint with a custom predicate, and I want to expose validation to a form library that consumes Standard Schema V1. How do I wire the predicate map into the validator, what does a validation issue look like, and how do I get a Standard Schema compatible validator from SchemaUtil? Also tell me how to validate the schema definition itself.",
+      "expected_output": "Defines a stable PredicateMap whose names match the schema constraint's predicate field, passes it to DocumentValidator.create / util.validator, explains Issue {code,message,path} and async validate, uses `util.standardValidator()['~standard'].validate` (or StandardDocumentValidator.create), and calls `SchemaValidator.validate(schema)` for schema conformance.",
+      "files": [],
+      "assertions": []
+    }
+  ]
+}

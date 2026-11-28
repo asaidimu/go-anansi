@@ -24,6 +24,13 @@ export { container as DataTypes } from "./schema/dt.ts";
 // Schema helpers — hydrate/defaults/empty/pick/required + memoized validator.
 export { SchemaUtil } from "./schema/util.ts";
 
+// Persisted document shape: user fields + injected system fields.
+export type {
+  Document,
+  DocumentModel,
+  SystemMetadata,
+} from "./schema/document.ts";
+
 // Error vocabulary: registered SystemError codes shared by every subsystem,
 // plus the builder and the package predicate.
 export { AnansiCodes, anansiError, isAnansiError, SystemError } from "./errors.ts";
@@ -118,15 +125,14 @@ export type {
 export type { InferSchema } from "./schema/infer-schema.ts";
 
 // Schema builder
-export { s } from "./schema/builder.ts";
+export { s, SchemaBuilder } from "./schema/builder.ts";
 export type {
   BuiltSchema,
   BuildDoc,
-  FieldBuilder,
-  InferBuilder,
+  InferType,
+  InferDocumentType,
   InferFieldDocValue,
   InferFieldValue,
-  NestedSchemaBuilder,
   ScalarKind,
   TopLevelSchemaBuilder,
 } from "./schema/builder.ts";

@@ -850,37 +850,9 @@ spatial_index_on_geometry_field: (params) => {
     const root = params.root as Record<string, any>;
     const issues: Issue[] = [];
 
-    const resolveFieldPath = (
-      path: string,
-      contextFields: Record<string, any>,
-    ): boolean => {
-      const parts = path.split(".");
-      let current = contextFields;
-      for (let i = 0; i < parts.length; i++) {
-        const part = parts[i]!;
-        const field = current[part];
-        if (field === undefined) return false;
-        if (i === parts.length - 1) return true;
-
-        const fieldMap = field as Record<string, any>;
-        if (fieldMap["type"] === "object") {
-          const schemaRef = fieldMap["schema"] as Record<string, any>;
-          if (schemaRef && schemaRef["id"]) {
-            const nestedSchema = getSchemaByID(root, String(schemaRef["id"]));
-            if (nestedSchema && nestedSchema["fields"]) {
-              current = nestedSchema["fields"] as Record<string, any>;
-              continue;
-            }
-          }
-        }
-        return false;
-      }
-      return false;
-    };
-
     const checkConstraints = (
       constraints: Record<string, any>,
-      contextFields: Record<string, any>,
+      scopeRoot: Record<string, any>,
       basePath: string,
     ) => {
       for (const [constraintID, constraintData] of Object.entries(
@@ -894,7 +866,7 @@ spatial_index_on_geometry_field: (params) => {
           if (Array.isArray(fieldsArray)) {
             fieldsArray.forEach((fieldPath, i) => {
               if (typeof fieldPath === "string") {
-                if (!resolveFieldPath(fieldPath, contextFields)) {
+                if (!resolveFieldByPath(scopeRoot, fieldPath)) {
                   issues.push(
                     metaIssue(
                       "CONSTRAINT_FIELD_NOT_FOUND",
@@ -913,7 +885,7 @@ spatial_index_on_geometry_field: (params) => {
     const rootFields = root["fields"] as Record<string, any>;
     const rootConstraints = root["constraints"] as Record<string, any>;
     if (rootConstraints && rootFields)
-      checkConstraints(rootConstraints, rootFields, "");
+      checkConstraints(rootConstraints, root, "");
 
     const schemas = root["schemas"] as Record<string, any>;
     if (schemas) {
@@ -922,8 +894,11 @@ spatial_index_on_geometry_field: (params) => {
           const sMap = schemaData as Record<string, any>;
           const sConstraints = sMap["constraints"] as Record<string, any>;
           const sFields = sMap["fields"] as Record<string, any>;
-          if (sConstraints && sFields)
-            checkConstraints(sConstraints, sFields, `schemas.${schemaID}.`);
+          if (sConstraints && sFields) {
+            // Field refs are names/paths, not `fields` map keys. Give the
+            // shared resolver a root whose fields are this schema's fields.
+            checkConstraints(sConstraints, { ...root, fields: sFields }, `schemas.${schemaID}.`);
+          }
         }
       }
     }

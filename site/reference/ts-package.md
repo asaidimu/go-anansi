@@ -59,17 +59,23 @@ envelope (`FLAG_COMPRESSED`, `FLAG_ENCRYPTED`, `FLAG_HASH_PRESENT`).
 ## Validation
 
 ```ts
-import { DocumentValidator, SchemaValidator } from "@asaidimu/anansi";
+import {
+  DocumentValidator,
+  SchemaValidator,
+  type Issue,
+} from "@asaidimu/anansi";
 
-const validator = new DocumentValidator(manifest /* or schema */);
+// Factories compile the schema into a validation graph; the constructor is
+// protected. Pass a predicate map ({} when the schema has no custom rules).
+const validator = DocumentValidator.create(schema, {});
 const issues: Issue[] = await validator.validate(doc);
 const partial         = await validator.validatePartial(doc);
 const loose           = await validator.validateLoose(doc);
 
-const schemaIssues = await SchemaValidator.validate(schemaDef); // vs meta-schema
+const schemaIssues = await SchemaValidator.validate(schema); // vs meta-schema
 ```
 
-`Issue[]` mirrors the Go `common.Issue` shape (code, message, location), so
+`Issue[]` mirrors the Go `common.Issue` shape (code, message, path), so
 validation results cross the language boundary intact. For form libraries,
 `StandardDocumentValidator` implements the **Standard Schema** interface —
 drop it straight into TanStack Form, Conform, or any Standard-Schema-aware
@@ -77,8 +83,28 @@ tooling:
 
 ```ts
 import { StandardDocumentValidator } from "@asaidimu/anansi";
-const schema = new StandardDocumentValidator(manifest);
+const standard = StandardDocumentValidator.create(schema, {});
 ```
+
+## Document types
+
+Builder inference covers user-defined fields only. Persisted documents add the
+system fields injected by the Go layer:
+
+```ts
+import { type Document, type DocumentModel, type InferType } from "@asaidimu/anansi";
+
+type User = InferType<typeof userBuilder>;
+type UserDocument = Document<User>;             // User & { _id_; _metadata_ }
+type TenantDocument = Document<User, { tenant: string }>;
+const systemOnly: DocumentModel<{ tenant: string }> = { /* _id_, _metadata_ */ };
+```
+
+`Document<T, Metadata>` is `T & DocumentModel<Metadata>`. The metadata generic
+adds provider-defined keys to the reserved metadata block (`version`, `created`,
+`updated`, `checksum`, optional `signature`). Builder-generated schemas do not
+declare `_id_` / `_metadata_`, so strict validation of a persisted document
+reports them as unexpected; validate the user-data object instead.
 
 ## Migrations without Go
 
@@ -134,6 +160,7 @@ fails the build before a release can cut. See the
 | Wire codecs | `encodeDocument`, `decodeDocument`, `encodeBatchRows`, `encodeBatchColumnar`, `decodeBatch` |
 | Transforms | `encodeAnansiPacket`, `decodeAnansiPacket`, `FLAG_*` |
 | Validation | `DocumentValidator`, `SchemaValidator`, `StandardDocumentValidator`, `Issue`, `PredicateMap` |
+| Document types | `InferType`, `Document`, `DocumentModel`, `SystemMetadata` |
 | Migrations | `MigrationEngine`, `classifyChangeImpact`, `calculateNextBump`, `bumpVersion`, `schemaChangeToPatch`, migration/patch types |
 | Utilities | `deepMerge`, `sha256` |
 

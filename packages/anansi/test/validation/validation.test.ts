@@ -305,6 +305,30 @@ describe("index predicates resolve paths, not ids (drift fix)", () => {
     ]);
   });
 
+  it("constraint fields resolve by name, not field ids", async () => {
+    const withConstraint = {
+      ...schema,
+      constraints: {
+        c1: { name: "c1", predicate: "always", fields: ["title"] },
+      },
+    };
+    const issues = await SchemaValidator.validate(withConstraint as never);
+    expect(
+      issues.filter((i) => i.code === "CONSTRAINT_FIELD_NOT_FOUND"),
+    ).toEqual([]);
+
+    const byKey = {
+      ...withConstraint,
+      constraints: {
+        c1: { name: "c1", predicate: "always", fields: ["f_title"] },
+      },
+    };
+    const bad = await SchemaValidator.validate(byKey as never);
+    expect(
+      bad.some((i) => i.code === "CONSTRAINT_FIELD_NOT_FOUND"),
+    ).toBe(true);
+  });
+
   it("every meta-schema issue carries severity 'error' (Go parity)", async () => {
     const bad = {
       ...schema,

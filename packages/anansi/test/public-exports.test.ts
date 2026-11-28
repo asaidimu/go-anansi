@@ -8,9 +8,14 @@ import type {
   StandardDocumentValidator as RootStandardDocumentValidator,
   ValidatedSchemaDefinition as RootValidatedSchemaDefinition,
   SchemaUtil as RootSchemaUtil,
+  SchemaBuilder as RootSchemaBuilder,
   AnansiCode as RootAnansiCode,
   BuiltSchema,
-  InferBuilder,
+  Document as RootDocument,
+  DocumentModel as RootDocumentModel,
+  SystemMetadata as RootSystemMetadata,
+  InferType,
+  InferDocumentType,
   InferSchema,
   InferredTypeNode,
 } from "../src/index.ts";
@@ -19,9 +24,14 @@ const _typePins: [
   RootStandardDocumentValidator | null,
   RootValidatedSchemaDefinition | null,
   RootSchemaUtil | null,
+  RootSchemaBuilder | null,
   RootAnansiCode | null,
   BuiltSchema | null,
-  InferBuilder<unknown> | null,
+  RootDocument<{ name: string }> | null,
+  RootDocumentModel | null,
+  RootSystemMetadata | null,
+  InferType<unknown> | null,
+  InferDocumentType<unknown> | null,
   InferSchema<{ name: string; version: string }> | null,
   InferredTypeNode | null,
 ] | null = null;
@@ -57,6 +67,7 @@ describe("public barrel (src/index.ts)", () => {
     const builder = await import("../src/schema/builder.ts");
     const inference = await import("../src/schema/infer-runtime.ts");
     expect(root.s).toBe(builder.s);
+    expect(root.SchemaBuilder).toBe(builder.SchemaBuilder);
     expect(root.inferType).toBe(inference.inferType);
     expect(root.buildRegistry).toBe(inference.buildRegistry);
     expect(root.formatTree).toBe(inference.formatTree);
