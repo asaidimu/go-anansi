@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/asaidimu/go-anansi/v8/core/data/container"
+	"github.com/asaidimu/go-anansi/v8/core/container"
 	"github.com/asaidimu/go-anansi/v8/core/document"
 	anansi "github.com/asaidimu/go-anansi/v8/core/encoding/anansi"
 	cjson "github.com/asaidimu/go-anansi/v8/core/encoding/json"
@@ -270,7 +270,7 @@ func TestEncodingIsDeterministic(t *testing.T) {
 }
 
 // TestDocumentIntegration exercises the Document/DocumentPool-level wiring
-// (Document.ToAnansi / DocumentPool.FromAnansi), proving the codec composes
+// (anansi.Marshal / anansi.Unmarshal on documents), proving the codec composes
 // correctly with the rest of the document package, not just at the raw
 // container level tested above.
 func TestDocumentIntegration(t *testing.T) {
@@ -283,20 +283,26 @@ func TestDocumentIntegration(t *testing.T) {
 		t.Fatalf("compile schema: %v", err)
 	}
 
-	doc, err := pool.FromJSON([]byte(fullPayload))
+	doc, err := pool.New()
 	if err != nil {
-		t.Fatalf("FromJSON: %v", err)
+		t.Fatalf("New: %v", err)
+	}
+	if err := cjson.Unmarshal([]byte(fullPayload), doc); err != nil {
+		t.Fatalf("Unmarshal JSON: %v", err)
 	}
 	defer pool.Release(doc)
 
-	wire, err := doc.ToAnansi(0)
+	wire, err := anansi.Marshal(doc)
 	if err != nil {
-		t.Fatalf("ToAnansi: %v", err)
+		t.Fatalf("Marshal: %v", err)
 	}
 
-	doc2, err := pool.FromAnansi(wire)
+	doc2, err := pool.New()
 	if err != nil {
-		t.Fatalf("FromAnansi: %v", err)
+		t.Fatalf("New decode target: %v", err)
+	}
+	if err := anansi.Unmarshal(wire, doc2); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
 	}
 	defer pool.Release(doc2)
 

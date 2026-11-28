@@ -6,8 +6,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/asaidimu/go-anansi/v8/core/container"
 	"github.com/asaidimu/go-anansi/v8/core/data"
-	"github.com/asaidimu/go-anansi/v8/core/data/container"
 	cjson "github.com/asaidimu/go-anansi/v8/core/encoding/json"
 	"github.com/asaidimu/go-anansi/v8/core/schema/definition"
 )
@@ -44,12 +44,12 @@ func rowForDoc(t *testing.T, col *DocumentPool, d *Document) ([]string, []any) {
 				values = append(values, nil) // absent field → NULL column
 				continue
 			}
-			b, err := d.SerializeField(name)
-			if err != nil {
+			s, present, err := cjson.SerializeField(d.AsContainer(), name)
+			if err != nil || !present {
 				values = append(values, nil)
 				continue
 			}
-			values = append(values, string(b))
+			values = append(values, s)
 			continue
 		}
 		if name == data.DocumentIDField {

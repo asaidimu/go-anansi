@@ -3,7 +3,7 @@ package anansi
 import (
 	"fmt"
 
-	"github.com/asaidimu/go-anansi/v8/core/data/container"
+	"github.com/asaidimu/go-anansi/v8/core/container"
 	"github.com/asaidimu/go-anansi/v8/core/schema/definition"
 )
 
@@ -14,10 +14,17 @@ import (
 // order — only on both sides sharing the same compiled schema (and
 // therefore the same field->key mapping). The index is built once per
 // schema in the resource tree instead of per packet.
-func decodeSparseBody(r *byteReader, cs *definition.CompiledSchema, version header, doc *container.DataContainer, res *slotCodec, pool *container.Pool) error {
+func decodeSparseBody(r *byteReader, cs *definition.CompiledSchema, version header, doc *container.DataContainer, res *slotCodec, factory container.Factory) error {
 	n, err := r.readUvarint()
 	if err != nil {
 		return fmt.Errorf("anansi: read sparse field count: %w", err)
+	}
+	// A well-formed packet lists each wire field at most once, so the field
+	// count is bounded by the schema's wire-field list. Validate before the
+	// loop allocates or appends (spec 9.2.1), since sparse value blocks
+	// follow their field tags in stream order and cannot be counted ahead.
+	if n > uint64(len(res.fields)) {
+		return fmt.Errorf("anansi: sparse packet field count %d exceeds schema field count %d", n, len(res.fields))
 	}
 	for i := uint64(0); i < n; i++ {
 		raw, err := r.readUvarint()
@@ -36,7 +43,7 @@ func decodeSparseBody(r *byteReader, cs *definition.CompiledSchema, version head
 			doc.SetNull(wf.key)
 			continue
 		}
-		if err := readFieldPayload(r, cs, doc, *wf, pool); err != nil {
+		if err := fillValue(r, cs, doc, *wf, factory); err != nil {
 			return fmt.Errorf("anansi: decode sparse field %q: %w", wf.name, err)
 		}
 	}

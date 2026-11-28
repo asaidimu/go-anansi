@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/asaidimu/go-anansi/v8/core/data"
+	cjson "github.com/asaidimu/go-anansi/v8/core/encoding/json"
 	"github.com/asaidimu/go-anansi/v8/core/schema/definition"
 )
 
@@ -400,8 +401,9 @@ func TestJSONRoundTrip(t *testing.T) {
 	b, err := json.Marshal(d)
 	require.NoError(t, err)
 
-	re, err := newTestCollection(t).FromJSON(b)
+	re, err := newTestCollection(t).New()
 	require.NoError(t, err)
+	require.NoError(t, cjson.Unmarshal(b, re))
 	assert.Equal(t, d.ID(), re.ID())
 	assert.Equal(t, d.Data(), re.Data())
 	assert.Equal(t, d.Metadata(), re.Metadata())

@@ -9,13 +9,17 @@ import (
 	"time"
 
 	"github.com/asaidimu/go-anansi/v8/core/data"
+	"github.com/asaidimu/go-anansi/v8/core/schema"
+	"github.com/asaidimu/go-anansi/v8/core/schema/binding"
 )
 
-// init registers document.DocumentModel with data's system-model registry so
+// init registers document.DocumentModel with the system-model registries so
 // struct binding, struct extraction, and DTO schema generation treat the embed
-// exactly like data.DocumentModel.
+// exactly like data.DocumentModel. data's registry serves the map-backed data
+// binder; binding's registry serves the shared struct binder and walker.
 func init() {
 	data.RegisterSystemModelType(reflect.TypeFor[DocumentModel](), linkDocumentModelParent)
+	binding.RegisterSystemModelType(reflect.TypeFor[DocumentModel](), linkDocumentModelParent)
 }
 
 func linkDocumentModelParent(embed any, parent any) {
@@ -43,7 +47,6 @@ type DocumentModel struct {
 func (dm *DocumentModel) GetID() string {
 	return dm.ID
 }
-
 
 // Document builds a fully initialized container-backed document from the
 // enclosing struct via the DTO schema of its type. Requires the model to have
@@ -250,7 +253,7 @@ func poolFromType(t reflect.Type) (*DocumentPool, error) {
 	if v, ok := modelPoolCache.Load(t); ok {
 		return v.(*DocumentPool), nil
 	}
-	schemaBytes, err := data.ExtractDTOSchemaDirect(reflect.New(t).Interface())
+	schemaBytes, err := schema.ExtractDTOSchemaDirect(reflect.New(t).Interface())
 	if err != nil {
 		return nil, err
 	}

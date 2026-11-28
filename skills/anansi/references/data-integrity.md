@@ -30,19 +30,23 @@ it is the schema-bound pool — **compile the schema once, decode many**:
 
 ```go
 pool, err := document.NewDocumentPool(schema)   // Compile + Link once
-doc, err  := pool.FromJSON(jsonBytes)           // pooled decode per call
+doc, err := pool.New()                          // pooled container per call
 defer pool.Release(doc)                         // return container to the pool
+if err := cjson.Unmarshal(jsonBytes, doc); err != nil {
+    return err
+}
 ```
 
-`FromJSON` (core/document/pool.go:130) grabs a pooled `DataContainer`, runs the
-schema-driven codec `cjson.DecodeJSONInto` (core/encoding/json/decoder.go:41)
-straight into it — no `map[string]any` intermediate, no reflection — then fills
-`_id_` (payload wins, else generated), metadata defaults, and the checksum.
+`json.Unmarshal` (core/encoding/json/struct.go) sees the document's schema-stamped
+container and decodes straight into it — no `map[string]any` intermediate, no
+reflection. The document's `UnmarshalJSON` hook then re-applies any construction
+options passed to `pool.New`, fills `_id_` (payload wins unless an option set it,
+else generated), metadata defaults, and the checksum.
 
 Alternatives, in order of allocation-friendliness:
 
-- **`DocumentPool.FromJSON`** — recommended; pooled + schema-driven, the
-  default fast path.
+- **`cjson.Unmarshal` / `json.Unmarshal`** — recommended; pooled +
+  schema-driven, the default fast path.
 - **`cjson.DecodeJSONIntoUnsafe(cs, data, doc, pool)`** — skips the
   string-copy allocation that dominates decode memory, in exchange for a
   buffer-lifetime contract: the caller must not mutate/reuse/pool `data` while

@@ -6,6 +6,7 @@ import (
 
 	"github.com/asaidimu/go-anansi/v8/core/data"
 	"github.com/asaidimu/go-anansi/v8/core/document"
+	cjson "github.com/asaidimu/go-anansi/v8/core/encoding/json"
 	"github.com/asaidimu/go-anansi/v8/core/query"
 	"github.com/asaidimu/go-anansi/v8/core/query/native"
 	"github.com/asaidimu/go-anansi/v8/core/schema/definition"
@@ -127,7 +128,7 @@ func (i *SQLiteInsertValues) processDocumentFields(
 			// toSQLiteValue; materializing them via Get would be wasted.
 			if fieldDef != nil && fieldDef.Type.IsContainer() {
 				if d, ok := doc.(*document.Document); ok {
-					s, present, err := d.SerializeFieldString(string(fieldDef.Name))
+					s, present, err := cjson.SerializeField(d.AsContainer(), string(fieldDef.Name))
 					if err != nil {
 						return nil, nil, err
 					}

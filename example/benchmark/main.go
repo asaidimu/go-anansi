@@ -2,7 +2,7 @@
 //
 //	schema JSON on disk -> anansi migrate generate -> migrations.Apply
 //	-> schemas.InitOrdersModel (generated full-mode wrapper)
-//	-> JSON decode straight into a pooled container (orders.FromJSON)
+//	-> JSON decode straight into a pooled container (json.Unmarshal)
 //	-> bind container -> typed struct (doc.BindTo)
 //	-> bind struct -> container (orders.FromStruct)
 //	-> persist (orders.CreateOne)
@@ -20,6 +20,7 @@ import (
 
 	"github.com/asaidimu/go-anansi/v8"
 	"github.com/asaidimu/go-anansi/v8/core/data"
+	cjson "github.com/asaidimu/go-anansi/v8/core/encoding/json"
 	"github.com/asaidimu/go-anansi/v8/core/query"
 	"go.uber.org/zap"
 
@@ -66,8 +67,12 @@ func main() {
 		"notes": ["Priority customer", "Fragile items"]
 	}`)
 
-	doc, err := orders.FromJSON(raw)
+	doc, err := orders.New()
 	if err != nil {
+		fmt.Fprintln(os.Stderr, "new document:", err)
+		os.Exit(1)
+	}
+	if err := cjson.Unmarshal(raw, doc); err != nil {
 		fmt.Fprintln(os.Stderr, "decode:", err)
 		os.Exit(1)
 	}
