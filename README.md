@@ -294,7 +294,7 @@ specification.
 
 ## Command-Line Interface
 
-The `anansi` CLI (`cmd/anansi`) orchestrates the development loop:
+The `anansi` CLI (`cmd/anansi`, built on the importable [`cli`](cli) package) orchestrates the development loop:
 
 ```bash
 anansi scaffold [dir]            # Create a new project with default config
@@ -306,9 +306,37 @@ anansi migrate squash <col>      # Consolidate intermediate migrations
 anansi version                   # Print version
 ```
 
-Configuration lives in an `anansi.yaml` at the project root (defaults: schema
+Configuration lives in an `anansi.json` at the project root (defaults: schema
 glob `schemas/**/*.schema.json`, lockfile `schemas.lock.json`, migrations in
-`migrations/`).
+`migrations/`). Relative paths in it resolve against the working directory, so
+run commands from the project root.
+
+### Embedding the CLI
+
+Tools built on anansi can mount these commands in their own CLI instead of
+asking users to install and run a second binary. The commands then come from the
+go-anansi version the tool was built against, and they return errors instead of
+exiting the process:
+
+```go
+import "github.com/asaidimu/go-anansi/v8/cli"
+
+db := &cobra.Command{Use: "db", Short: "Schema, migrations and code generation"}
+db.AddCommand(cli.Commands(cli.Options{
+    // Optional: read settings from the host's own config instead of anansi.json.
+    Config: func() (*cli.Config, error) {
+        cfg := cli.DefaultConfig()
+        cfg.Schema.Glob = "model/**/*.schema.json"
+        return cfg, nil
+    },
+})...)
+root.AddCommand(db) // mytool db migrate generate, mytool db codegen golang, ...
+```
+
+`cli.Commands` returns `scaffold`, `agents`, `migrate`, `codegen` and `schema`
+unparented, so the host chooses their names. To run a step without cobra, call
+`cli.GenerateMigrations`, `cli.GenerateGo` or `cli.GenerateTypeScript` with a
+`cli.Config`.
 
 ---
 
@@ -399,7 +427,7 @@ p, err := anansi.Setup(anansi.SetupConfig{
 - **`core/events`** — the generic publish/subscribe event bus.
 - **`sqlite`** — the reference `executor`/`query` implementation.
 - **`codegen`** — `golang`, `typescript`, and `faker` generators.
-- **`cmd/anansi`** — the CLI.
+- **`cli`** — the CLI as an importable package; **`cmd/anansi`** is its thin `main`.
 
 ### Data flow
 

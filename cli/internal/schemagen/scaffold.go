@@ -47,6 +47,18 @@ func scaffoldModuleVersion(anansiVersion string) string {
 	return defaultAnansiVersion
 }
 
+// @note #cli-20261203-003 issue : scaffold falls back to a stale go-anansi version when the release is unknown
+// @priority low
+// @tags #cli #scaffold
+// @author claude
+//
+// scaffoldModuleVersion returns defaultAnansiVersion for anything that is not a
+// v8 semver: `go run ./cmd/anansi`, or a host whose go.mod replaces go-anansi
+// with a directory (cli.Options.Release is then "dev"; see releaseFromBuildInfo).
+// New projects then require v8.4.7 while v8.11.0 is current. Fix: derive the
+// fallback from the build information, embed a version file at release time, or
+// refuse with a message that names the --version flag instead of guessing.
+
 const defaultAnansiVersion = "v8.4.7"
 
 var semverV8Re = regexp.MustCompile(`^v8\.\d+\.\d+(-[0-9A-Za-z.\-]+)?(\+[0-9A-Za-z.\-]+)?$`)

@@ -35,3 +35,10 @@ tmp/*
 /anansi
 node_modules
 *.bundle
+Anansi_Schema_Encoding_Report.pdf
+go-anansi-containervm-performance.pdf
+go-anansi-struct-serialization-feasibility.pdf
+go-anansi-containervm.bundle
+go-anansi-perf-work.bundle
+go-anansi-schema-encoding.bundle
+0001-feat-cli-export-the-anansi-cli-as-an-importable-package.patch
