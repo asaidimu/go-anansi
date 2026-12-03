@@ -334,7 +334,10 @@ root.AddCommand(db) // mytool db migrate generate, mytool db codegen golang, ...
 ```
 
 `cli.Commands` returns `scaffold`, `agents`, `migrate`, `codegen` and `schema`
-unparented, so the host chooses their names. To run a step without cobra, call
+unparented, so the host chooses their names. A host that derives its own
+defaults can still honour an explicit `anansi.json` with
+`cli.LoadConfigOver(base, "anansi.json")`, which applies only the fields the
+file sets on top of `base`. To run a step without cobra, call
 `cli.GenerateMigrations`, `cli.GenerateGo` or `cli.GenerateTypeScript` with a
 `cli.Config`.
 

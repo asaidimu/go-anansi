@@ -223,3 +223,56 @@ func TestGenerate_EndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(ts), "price")
 }
+
+func TestLoadConfigOver(t *testing.T) {
+	newBase := func() *Config {
+		base := DefaultConfig()
+		base.Schema.Glob = "{core,modules}/**/*.schema.json"
+		base.Schema.Lockfile = "derived.lock.json"
+		base.GoGen.NameRules = DefaultConfig().GoGen.NameRules
+		return base
+	}
+	write := func(t *testing.T, body string) string {
+		path := filepath.Join(t.TempDir(), "anansi.json")
+		require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
+		return path
+	}
+
+	t.Run("fields the file omits keep the base value", func(t *testing.T) {
+		base := newBase()
+		got, err := LoadConfigOver(base, write(t, `{"schema":{"migrations_dir":"db/migrations/"}}`))
+		require.NoError(t, err)
+		require.Equal(t, "db/migrations/", got.Schema.MigrationsDir, "set by the file")
+		require.Equal(t, "{core,modules}/**/*.schema.json", got.Schema.Glob, "kept from base, not reset to the default")
+		require.Equal(t, "derived.lock.json", got.Schema.Lockfile)
+	})
+
+	t.Run("fields the file sets win", func(t *testing.T) {
+		got, err := LoadConfigOver(newBase(), write(t, `{"schema":{"glob":"x/*.json"},"gogen":{"name_rules":[{"pattern":"^t_(.+)$","prefix":"T"}]}}`))
+		require.NoError(t, err)
+		require.Equal(t, "x/*.json", got.Schema.Glob)
+		require.Len(t, got.GoGen.NameRules, 1)
+		require.Equal(t, "T", got.GoGen.NameRules[0].Prefix)
+	})
+
+	t.Run("base is never modified", func(t *testing.T) {
+		base := newBase()
+		before := *base
+		_, err := LoadConfigOver(base, write(t, `{"schema":{"glob":"x/*.json","lockfile":"y.lock"}}`))
+		require.NoError(t, err)
+		require.Equal(t, before, *base)
+	})
+
+	t.Run("a missing file yields a copy of base", func(t *testing.T) {
+		base := newBase()
+		got, err := LoadConfigOver(base, filepath.Join(t.TempDir(), "absent.json"))
+		require.NoError(t, err)
+		require.Equal(t, *base, *got)
+		require.NotSame(t, base, got)
+	})
+
+	t.Run("invalid JSON is an error", func(t *testing.T) {
+		_, err := LoadConfigOver(newBase(), write(t, `{not json`))
+		require.ErrorContains(t, err, "parse config")
+	})
+}

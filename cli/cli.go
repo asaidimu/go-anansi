@@ -201,6 +201,15 @@ func LoadConfig(path string) (*Config, error) {
 // LoadConfig) and resolve relative paths against it, or chdir for the duration
 // of a command. Whichever is chosen, document it on Config.
 
+// LoadConfigOver reads the configuration file at path and applies the fields it
+// sets on top of base. Fields the file omits keep their value from base, which
+// is how a host that derives its own defaults (from its own settings) still
+// honours an explicit anansi.json. base is not modified: the result is a copy,
+// and a missing file yields a copy of base.
+func LoadConfigOver(base *Config, path string) (*Config, error) {
+	return schemagen.ApplyConfigFile(base, path)
+}
+
 // ResolveConfig loads the nearest anansi.json, returning ErrNoConfig when the
 // project has none. It is the default for Options.Config.
 func ResolveConfig() (*Config, error) {

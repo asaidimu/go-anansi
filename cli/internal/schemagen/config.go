@@ -133,7 +133,16 @@ func DefaultConfig() *Config {
 }
 
 func LoadConfig(path string) (*Config, error) {
-	cfg := DefaultConfig()
+	return ApplyConfigFile(DefaultConfig(), path)
+}
+
+// ApplyConfigFile reads the config file at path and applies the fields it sets
+// on top of base. Fields the file omits keep their value from base, so a host
+// that derives its own defaults still honours an explicit file. base is not
+// modified: the result is a copy, and a missing file yields a copy of base.
+func ApplyConfigFile(base *Config, path string) (*Config, error) {
+	local := *base
+	cfg := &local
 
 	data, err := os.ReadFile(path)
 	if err != nil {
