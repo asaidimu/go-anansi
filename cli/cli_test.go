@@ -316,3 +316,79 @@ func TestErrNoSchemas(t *testing.T) {
 		require.ErrorContains(t, err, `no schema files matching`, name+": the message is unchanged")
 	}
 }
+
+// snapshotTree returns every file under root with its contents.
+func snapshotTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		files[path] = string(data)
+		return err
+	})
+	require.NoError(t, err)
+	return files
+}
+
+// scaffoldProject creates a scaffolded project, makes it the working directory
+// and returns its path together with the loaded configuration.
+func scaffoldProject(t *testing.T) (string, *Config) {
+	t.Helper()
+	proj := filepath.Join(t.TempDir(), "proj")
+	root := NewRootCommand(Options{Release: "v8.1.0"})
+	root.SetOut(&bytes.Buffer{})
+	root.SetErr(&bytes.Buffer{})
+	root.SetArgs([]string{"scaffold", proj, "--no-interactive"})
+	require.NoError(t, root.Execute())
+	t.Chdir(proj)
+	cfg, err := ResolveConfig()
+	require.NoError(t, err)
+	return proj, cfg
+}
+
+func TestGenerateMigrations_CheckAndDryRunWriteNothing(t *testing.T) {
+	proj, cfg := scaffoldProject(t)
+
+	// Hand-written schema change that is not yet normalized: the situation in
+	// which normalization used to rewrite the file (and leave a .bak) even
+	// under --check.
+	schemaPath := filepath.Join(proj, "schemas", "example.schema.json")
+	raw, err := os.ReadFile(schemaPath)
+	require.NoError(t, err)
+	var schema map[string]any
+	require.NoError(t, json.Unmarshal(raw, &schema))
+	schema["fields"].(map[string]any)["019f4066-6563-7605-8bfb-c27365b73581"] = map[string]any{"name": "price", "type": "decimal"}
+	raw, err = json.Marshal(schema) // compact: differs from normalized form
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(schemaPath, raw, 0o644))
+
+	before := snapshotTree(t, proj)
+
+	err = GenerateMigrations(cfg, true, false)
+	require.ErrorContains(t, err, "migrations needed")
+	require.Equal(t, before, snapshotTree(t, proj), "--check must not write, back up or normalize anything")
+
+	require.NoError(t, GenerateMigrations(cfg, false, true))
+	require.Equal(t, before, snapshotTree(t, proj), "--dry-run must not write, back up or normalize anything")
+}
+
+func TestGenerateMigrations_DryRunDoesNotPruneTheLockfile(t *testing.T) {
+	proj, cfg := scaffoldProject(t)
+
+	// With the schema gone from disk, a real run prunes its lockfile entry. A
+	// dry run (or check) must only say so.
+	require.NoError(t, os.Remove(filepath.Join(proj, "schemas", "example.schema.json")))
+	before := snapshotTree(t, proj)
+
+	require.NoError(t, GenerateMigrations(cfg, false, true))
+	require.Equal(t, before, snapshotTree(t, proj), "--dry-run rewrote the lockfile")
+	require.NoError(t, GenerateMigrations(cfg, true, false))
+	require.Equal(t, before, snapshotTree(t, proj), "--check rewrote the lockfile")
+
+	// A real run still prunes it.
+	require.NoError(t, GenerateMigrations(cfg, false, false))
+	require.NotEqual(t, before, snapshotTree(t, proj))
+}

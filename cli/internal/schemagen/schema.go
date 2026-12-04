@@ -24,6 +24,10 @@ type SchemaFile struct {
 }
 
 func RunGen(cfg *Config, check, dryRun bool) error {
+	// Both --check and --dry-run promise to leave the project untouched: no
+	// normalized schema (or its .bak), metadata file or lockfile is written.
+	readOnly := dryRun || check
+
 	lock, err := ReadLockfile(cfg.Schema.Lockfile)
 	if err != nil {
 		return fmt.Errorf("read lockfile: %w", err)
@@ -34,7 +38,7 @@ func RunGen(cfg *Config, check, dryRun bool) error {
 		return err
 	}
 	generateMetadata := metadataFileExists(cfg.Metadata.SchemaPath) || cfg.Metadata.OutDir != ""
-	if mdChanged && !dryRun {
+	if mdChanged && !readOnly {
 		if err := writeMetadataFile(cfg.Metadata.SchemaPath, md); err != nil {
 			return err
 		}
@@ -65,11 +69,13 @@ func RunGen(cfg *Config, check, dryRun bool) error {
 			lockChanged = true
 		}
 		if lockChanged {
-			if err := backupFile(cfg.Schema.Lockfile); err != nil {
-				return fmt.Errorf("backup lockfile: %w", err)
-			}
-			if err := WriteLockfile(cfg.Schema.Lockfile, lock); err != nil {
-				return fmt.Errorf("update lockfile: %w", err)
+			if !readOnly {
+				if err := backupFile(cfg.Schema.Lockfile); err != nil {
+					return fmt.Errorf("backup lockfile: %w", err)
+				}
+				if err := WriteLockfile(cfg.Schema.Lockfile, lock); err != nil {
+					return fmt.Errorf("update lockfile: %w", err)
+				}
 			}
 			fmt.Println("all schemas are up to date")
 			return nil
@@ -82,7 +88,7 @@ func RunGen(cfg *Config, check, dryRun bool) error {
 		// Migrate runs the normalize/enrich step first so the on-disk schema,
 		// lockfile, and migration targets all agree on the system fields and
 		// user-declared metadata (same code path as `schema normalize`).
-		s, enrichedJSON, err := normalizeSchemaFile(m, md, dryRun)
+		s, enrichedJSON, err := normalizeSchemaFile(m, md, readOnly)
 		if err != nil {
 			return err
 		}
@@ -129,7 +135,7 @@ func RunGen(cfg *Config, check, dryRun bool) error {
 	}
 
 	if len(pending) == 0 {
-		if lockChanged {
+		if lockChanged && !readOnly {
 			if err := backupFile(cfg.Schema.Lockfile); err != nil {
 				return fmt.Errorf("backup lockfile: %w", err)
 			}
