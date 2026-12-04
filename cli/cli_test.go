@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -275,4 +278,27 @@ func TestLoadConfigOver(t *testing.T) {
 		_, err := LoadConfigOver(newBase(), write(t, `{not json`))
 		require.ErrorContains(t, err, "parse config")
 	})
+}
+
+func TestGenerateGo_FileIsRecognisedAsGenerated(t *testing.T) {
+	proj := filepath.Join(t.TempDir(), "proj")
+	root := NewRootCommand(Options{Release: "v8.1.0"})
+	root.SetOut(&bytes.Buffer{})
+	root.SetErr(&bytes.Buffer{})
+	root.SetArgs([]string{"scaffold", proj, "--no-interactive"})
+	require.NoError(t, root.Execute())
+	t.Chdir(proj)
+
+	cfg, err := ResolveConfig()
+	require.NoError(t, err)
+	require.NoError(t, GenerateGo(cfg, false))
+
+	path := filepath.Join(proj, "schemas", "example.schema.model.go")
+	file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ParseComments)
+	require.NoError(t, err)
+
+	// Go tooling (gopls, linters, go vet) decides this from the position of the
+	// "Code generated ... DO NOT EDIT." comment relative to the package clause.
+	require.True(t, ast.IsGenerated(file), "the generated-code header must come before the package clause")
+	require.Equal(t, "schemas", file.Name.Name)
 }

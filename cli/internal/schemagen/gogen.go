@@ -53,15 +53,15 @@ func RunGoGen(cfg *Config, dryRun bool, globs ...string) error {
 		ext := filepath.Ext(m)
 		outPath := strings.TrimSuffix(m, ext) + ".model.go"
 
-		var sb strings.Builder
-		fmt.Fprintf(&sb, "package %s \n", pkgName)
-
-		// 3. Generate Go source code
+		// 3. Generate Go source code. The generator writes the package clause
+		// itself, after the "Code generated ... DO NOT EDIT." header: Go tooling
+		// only recognises a file as generated when that comment comes first.
 		gen := golang.NewGoGenerator(&golang.GeneratorConfig{
 			TagConfig:      cfg.GoGen.Tags,
 			ScopedPackages: cfg.GoGen.ScopedPackages,
 			NameRules:      cfg.GoGen.NameRules,
 			Mode:           cfg.GoGen.Mode,
+			PackageName:    pkgName,
 		})
 
 		result, err := gen.Generate(raw)
@@ -69,8 +69,7 @@ func RunGoGen(cfg *Config, dryRun bool, globs ...string) error {
 			return fmt.Errorf("generate %s: %w", m, err)
 		}
 
-		fmt.Fprintf(&sb, "%s", result)
-		rawCode := sb.String()
+		rawCode := result
 
 		// 4. Format generated Go code using standard go/format
 		formattedCode, err := format.Source([]byte(rawCode))
