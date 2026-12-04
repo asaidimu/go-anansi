@@ -2,6 +2,7 @@ package schemagen
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -114,6 +115,10 @@ func (g *GoGenConfig) UnmarshalJSON(data []byte) error {
 	}
 	return nil
 }
+
+// ErrNoSchemas is wrapped by the errors that report no schema file matched the
+// configured glob, so a caller can tell "nothing to do yet" from a failure.
+var ErrNoSchemas = errors.New("no schema files")
 
 func DefaultConfig() *Config {
 	return &Config{

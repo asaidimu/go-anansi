@@ -39,6 +39,12 @@ const modulePath = "github.com/asaidimu/go-anansi/v8"
 // paths in it resolve against the process working directory.
 type Config = schemagen.Config
 
+// ErrNoSchemas is wrapped by the errors GenerateMigrations, GenerateGo and
+// GenerateTypeScript return when no schema file matches the configured glob
+// (the message is unchanged: `no schema files matching "<glob>"`). A host can
+// treat it as "nothing to do yet" with errors.Is.
+var ErrNoSchemas = schemagen.ErrNoSchemas
+
 // ErrNoConfig is returned by ResolveConfig when no anansi.json exists in the
 // working directory or any of its parents.
 var ErrNoConfig = errors.New("no anansi.json found in project tree")

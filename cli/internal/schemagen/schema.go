@@ -74,7 +74,7 @@ func RunGen(cfg *Config, check, dryRun bool) error {
 			fmt.Println("all schemas are up to date")
 			return nil
 		}
-		return fmt.Errorf("no schema files matching %q", cfg.Schema.Glob)
+		return fmt.Errorf("%w matching %q", ErrNoSchemas, cfg.Schema.Glob)
 	}
 
 	var files []SchemaFile

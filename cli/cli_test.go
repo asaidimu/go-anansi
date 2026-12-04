@@ -302,3 +302,17 @@ func TestGenerateGo_FileIsRecognisedAsGenerated(t *testing.T) {
 	require.True(t, ast.IsGenerated(file), "the generated-code header must come before the package clause")
 	require.Equal(t, "schemas", file.Name.Name)
 }
+
+func TestErrNoSchemas(t *testing.T) {
+	t.Chdir(t.TempDir())
+	cfg := DefaultConfig()
+
+	for name, err := range map[string]error{
+		"migrations": GenerateMigrations(cfg, false, false),
+		"go":         GenerateGo(cfg, false),
+		"typescript": GenerateTypeScript(cfg, false),
+	} {
+		require.ErrorIs(t, err, ErrNoSchemas, name)
+		require.ErrorContains(t, err, `no schema files matching`, name+": the message is unchanged")
+	}
+}

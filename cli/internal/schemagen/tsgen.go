@@ -15,7 +15,7 @@ func RunTSGen(cfg *Config, dryRun bool) error {
 		return fmt.Errorf("glob pattern %q: %w", cfg.Schema.Glob, err)
 	}
 	if len(matches) == 0 {
-		return fmt.Errorf("no schema files matching %q", cfg.Schema.Glob)
+		return fmt.Errorf("%w matching %q", ErrNoSchemas, cfg.Schema.Glob)
 	}
 
 	var schemas []*definition.Schema

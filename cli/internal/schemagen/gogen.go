@@ -26,7 +26,7 @@ func RunGoGen(cfg *Config, dryRun bool, globs ...string) error {
 		return err
 	}
 	if len(matches) == 0 {
-		return fmt.Errorf("no schema files matching %q", patterns)
+		return fmt.Errorf("%w matching %q", ErrNoSchemas, patterns)
 	}
 
 	// Default tags if none specified in cfg.GoGen. An explicit empty tags
