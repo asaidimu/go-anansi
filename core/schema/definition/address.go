@@ -5,6 +5,34 @@ import (
 	"strings"
 )
 
+// @note #addr-20261206-001 issue : Address assignment must be reviewed before addresses are generated into code
+// @priority high
+// @tags #addressing #codegen #schema
+// @author claude
+// @see #addr-20261206-002
+// @see #addr-20261206-003
+//
+// The maintainer's assessment is that address calculations are not deterministic and that the algorithm needs to be
+// checked. Treat that as the standing conclusion until the review below has been done.
+//
+// What a first experiment found, so that the review starts from data (core/document/address_stability_test.go pins it):
+//   - For one compiled schema the addresses were identical across 200 recompiles and 200 random orders of the JSON
+//     entries, so no run-to-run variation was observed. Fields are sorted by id, which makes the layout independent of
+//     the order of keys in the JSON.
+//   - The addresses are positional, so they are not stable as a function of a field's identity. Renaming a field (same
+//     id) changes nothing, and appending a field with a later id leaves every existing address alone. Inserting a field
+//     whose id sorts earlier, removing a field, or growing a nested object that precedes another object shifts every
+//     address after it. A projection that is its own subset schema gets a different layout from its parent.
+//   - "Deterministic" may therefore mean two things here: the same schema giving the same addresses twice, or the same
+//     field keeping its address across versions of the schema. The review should say which guarantee is required and
+//     test for it. Not covered by the experiment: other Go versions and platforms, concurrent compilation, schemas
+//     assembled by composition or linking, and the footprint rules in the multi-step region.
+//
+// Why it matters: generated code, the key translation tables between layouts (request envelope to collection, a
+// projection to its parent) and the binary wire format all depend on these numbers. Before any address is emitted into
+// generated code, add a layout fingerprint that the generated code asserts at start-up, and property-test random
+// schemas and evolution sequences against whichever guarantee is chosen.
+
 // =============================================================================
 // ADDRESS SPACE
 // =============================================================================

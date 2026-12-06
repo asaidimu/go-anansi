@@ -76,6 +76,31 @@ func (ns NestedSchema) MarshalJSON() ([]byte, error) {
 	return json.Marshal(proxy)
 }
 
+// @note #addr-20261206-002 todo : Schemas gain an optional "reserved" field to keep addresses stable
+// @priority high
+// @tags #addressing #schema #evolution
+// @author claude
+// @see #addr-20261206-001
+//
+// Proposal: every schema and nested schema may carry a top-level optional "reserved" of type
+// Record<"field" | "schema", string[]>, listing ids that were removed and must not be reused, for example
+// {"field": ["01a0..."], "schema": ["01a0..."]}. It lets a removal leave the layout alone instead of shifting every
+// address after it (the removal case in #addr-20261206-001), as protobuf's reserved does.
+//
+// Open points:
+//   - A reserved field id keeps its place in the id ordering and its slot, so later addresses do not move. A reserved
+//     schema id alone does not say how large the removed sub-block was, and that footprint decides the addresses of later
+//     siblings. Either record the footprint (for example {"id": ..., "footprint": n}), or accept that removing an object
+//     field still shifts later siblings.
+//   - Inserting a field whose id sorts before existing or reserved ids still shifts everything after it. Enforce that new
+//     ids sort after every existing and reserved id (UUIDv7 ids do when generated later), in validation and in schema diff.
+//   - Validation: a reserved id must not also appear in fields or schemas, and the compiler should report the clash.
+//   - Removal becomes "move the id to reserved" in the schema diff, in migrations and in the lockfile, and codegen has to
+//     keep the tombstones when it computes addresses and translation tables.
+//   - Reserved slots are never reclaimed, so they count against the 2^14 single-step and 2^27 multi-step limits; long-lived
+//     schemas need a deliberate way to retire them (a layout version bump).
+//   - The reserved list is part of the layout, so it belongs in the layout fingerprint.
+
 type Schema struct {
 	Version *common.Version `json:"version"`
 	BaseSchema

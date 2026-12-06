@@ -42,6 +42,36 @@ func (k DataContainerKey) IsNull() bool {
 	return k.DataPoint().IsNull()
 }
 
+// @note #addr-20261206-003 context : A container can be re-addressed without moving its values
+// @priority medium
+// @tags #addressing #container #projections
+// @author claude
+// @see #addr-20261206-001
+//
+// Values live in dense per-type slices (data) and the key-to-index map (positions) does the addressing, so moving a
+// document between two layouts is a rewrite of its keys, not of its values. Measured for a ten-field document (strings,
+// ints, a float, a bool and a string array), median of six runs:
+//   - new key index, reusing the value slices and the backing buffer: 233 ns, 3 allocations
+//   - the same, in place: about 290 ns per remap, no allocations
+//   - copying value by value into a fresh container: 929 ns, 16 allocations
+//   - for scale, the struct round trip (bind then FromStruct) on a similar document: about 14,400 ns, about 170 allocations
+// A translation table (source key to destination key for each field) is computed from the two layouts at generation time.
+// It is what a request-envelope-to-collection mapping and a projection would use, and it makes a projection with its own
+// schema cheap enough that a field mask over the parent layout is not needed for speed.
+//
+// Caveats before relying on it:
+//   - Excluding a field only makes it unreachable: its value stays in the shared slice and the backing buffer until the
+//     container is released or the slot is reused, and anything that copies the slices wholesale would carry it along (not
+//     checked for Clone). A value that must not escape, such as a password hash in a public projection, needs a copy by
+//     value or an explicit clear instead.
+//   - The descriptor half of the key (type, owner schema, field index, flags) is rewritten together with the address, and
+//     the DataTypes of each pair must match. A rename is free; a conversion or a derived field is not a remap.
+//   - Ownership moves: the source must not be used afterwards, and two live containers must not share the typed slices,
+//     because the slice headers are held by pointer.
+//   - Arrays of objects hold child containers with layouts of their own, so the table has to recurse. Validation against
+//     the destination schema and the metadata checksum still have to run after the translation.
+//   - Measured on a synthetic container with an in-package experiment, not yet through a real request.
+
 // DataContainer is a self-describing, type-indexed, poolable, sparse data container
 // keyed by DataContainerKey (64-bit) rather than DataPoint (32-bit).
 //
