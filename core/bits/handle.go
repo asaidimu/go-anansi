@@ -8,7 +8,7 @@ import (
 var (
 	ErrLengthExceedsBitSpace = errors.New("length exceeds maximum allowed bit space")
 	ErrLengthNegative        = errors.New("length cannot be negative")
-	ErrOffsetOutOfBounds     = errors.New("offset must be between 0 and 65536 (2^16)")
+	ErrOffsetOutOfBounds     = errors.New("offset must be in [0, 65536) (16-bit field)")
 	ErrIDExceedsBitSpace     = errors.New("id exceeds maximum allowed bit space")
 )
 
@@ -63,7 +63,7 @@ func (s HandleSpec) MaxID() uint64 {
 
 // Handle constructs a 64-bit Handle packing offset and length.
 func (s HandleSpec) Handle(offset, length int) (Handle, error) {
-	if offset < 0 || offset > MaxOffset {
+	if offset < 0 || offset >= MaxOffset {
 		return 0, fmt.Errorf("%w: got %d", ErrOffsetOutOfBounds, offset)
 	}
 	if length < 0 {
@@ -86,21 +86,22 @@ func (s HandleSpec) Handle(offset, length int) (Handle, error) {
 }
 
 // Offset extracts the offset (bits 0-15).
-func (h Handle) Offset() int32 {
-	return int32(h & 0xFFFF)
+func (h Handle) Offset() uint32 {
+	return uint32(h & 0xFFFF)
 }
 
 // Length extracts the stored length using the provided spec configuration.
-func (s HandleSpec) Length(h Handle) int32 {
+// The result is unsigned because a 32-bit length spec can exceed int32.
+func (s HandleSpec) Length(h Handle) uint32 {
 	bits := s.ConfiguredLengthBits()
 	mask := (uint64(1) << bits) - 1
-	return int32((uint64(h) >> 16) & mask)
+	return uint32((uint64(h) >> 16) & mask)
 }
 
 // Shift adjusts the Handle's offset by delta (positive or negative) and returns the updated Handle.
 func (s HandleSpec) Shift(h Handle, delta int) (Handle, error) {
 	newOffset := int(h.Offset()) + delta
-	if newOffset < 0 || newOffset > MaxOffset {
+	if newOffset < 0 || newOffset >= MaxOffset {
 		return h, fmt.Errorf("%w: got %d", ErrOffsetOutOfBounds, newOffset)
 	}
 

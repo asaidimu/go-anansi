@@ -287,7 +287,7 @@ Codegen validates projections **fail-fast**: unknown fields, `include` ∩
 `exclude`, `required` ∩ `optional`, and tag references to fields outside the
 final set are all errors.
 
-See [`docs/codegeneration-go.md`](docs/codegeneration-go.md) for the full
+See [`site/reference/codegen-modes.md`](site/reference/codegen-modes.md) for the full
 specification.
 
 ---
@@ -358,7 +358,7 @@ q := query.NewQueryBuilder().
 ```
 
 The engine partitions each query: the parts the `DatabaseInteractor` supports
-run in the backend, the residual runs in-memory. See [`QUERYLANG.md`](QUERYLANG.md)
+run in the backend, the residual runs in-memory. See [`site/reference/query-dsl.md`](site/reference/query-dsl.md)
 for the full grammar and its JSON mapping.
 
 ---
@@ -396,18 +396,17 @@ p, err := anansi.Setup(anansi.SetupConfig{
 
 ## Documentation
 
-- [`docs/codegeneration-go.md`](docs/codegeneration-go.md) — Go code generation,
+- [`site/reference/codegen-modes.md`](site/reference/codegen-modes.md) — Go code generation,
   the model collection, and projections.
-- [`docs/dto_spec.md`](docs/dto_spec.md) — the `anansi` struct tag spec and
+- [`site/reference/struct-tag-spec.md`](site/reference/struct-tag-spec.md) — the `anansi` struct tag spec and
   Go → schema inference.
-- [`docs/schema_ir.md`](docs/schema_ir.md) — the schema JSON representation.
-- [`docs/schema_address_spec.md`](docs/schema_address_spec.md),
-  [`docs/schema_versioning_model.md`](docs/schema_versioning_model.md),
-  [`docs/migration_semantics.md`](docs/migration_semantics.md) — schema
+- [`site/reference/schema-ir.md`](site/reference/schema-ir.md) — the schema JSON representation.
+- [`site/reference/schema-addressing.md`](site/reference/schema-addressing.md),
+  [`site/reference/schema-versioning.md`](site/reference/schema-versioning.md),
+  [`site/reference/migration-semantics.md`](site/reference/migration-semantics.md) — schema
   addressing, versioning, and migration semantics.
-- [`QUERYLANG.md`](QUERYLANG.md) — the query DSL grammar.
-- [`search.md`](search.md) — the pluggable full-text search proposal.
-- [`test-gap.md`](test-gap.md) — known test coverage gaps.
+- [`site/reference/query-dsl.md`](site/reference/query-dsl.md) — the query DSL grammar.
+- [`site/rfc/search.md`](site/rfc/search.md) — the pluggable full-text search proposal.
 - [`example/`](example/) — runnable examples: `basic` (typed CRUD via
   generated models), `api` (REST server), `events`, `migration`, `complex`,
   `benchmark`.
@@ -504,7 +503,6 @@ Notes for contributors:
   via the PR checklist. This is what enables the project's dual licensing.
 - `bin/bump.sh` upgrades the module's major version across the codebase — run
   with `--dry-run` first.
-- See [`test-gap.md`](test-gap.md) for areas that need more test coverage.
 - Report bugs and feature requests via
   [GitHub issues](https://github.com/asaidimu/go-anansi/issues).
 

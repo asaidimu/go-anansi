@@ -1,7 +1,7 @@
 # Migration Plan: Byte-Backed `CompiledSchema` & `bits.Registry[K, T]`
 
 ## Overview
-This migration plan aligns **Anansi Schema Binary Encoding Spec v1.2** ([`todo/schema_encoding.md`](file:///home/augustine/projects/go-anansi/todo/schema_encoding.md)) with **[`core/bits/registry.go`](file:///home/augustine/projects/go-anansi/core/bits/registry.go)** (`bits.Registry[K, T]`).
+This migration plan aligns **Anansi Schema Binary Encoding Spec v1.2** ([`todo/active/schema_encoding.md`](file:///home/augustine/projects/go-anansi/todo/active/schema_encoding.md)) with **[`core/bits/registry.go`](file:///home/augustine/projects/go-anansi/core/bits/registry.go)** (`bits.Registry[K, T]`).
 
 Instead of writing custom registry management code, schema registries instantiate `bits.Registry[K, *CompiledSchema]`, storing raw compiled schema payloads as entries inside `bits.Registry` and returning zero-copy `*CompiledSchema` views (`T`) automatically via `NewView`.
 
