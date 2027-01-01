@@ -79,11 +79,11 @@ func dump(cs *definition.CompiledSchema, doc *container.DataContainer) (map[stri
 // nameFor recovers a stored key's fully-qualified schema path. Addressable
 // leaves are named via the schema's cached address→path name (a single map
 // lookup, populated when the path was resolved). Non-terminal containers
-// (records, array-of-object fields, unions) carry no flat address, so they fall
-// back to their descriptor's local name.
+// (records, array-of-object fields, unions) carry no flat address, so they
+// resolve their descriptor's qualified path through the schema graph.
 func nameFor(cs *definition.CompiledSchema, key container.DataContainerKey) string {
 	if name, ok := cs.PathNameForAddress(uint32(key.DataPoint().ID())); ok {
 		return name
 	}
-	return cs.FieldPath(definition.FieldDescriptor(key.Descriptor()))
+	return cs.QualifiedFieldPath(definition.FieldDescriptor(key.Descriptor()))
 }

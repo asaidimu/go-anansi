@@ -353,7 +353,15 @@ func emitObject(cs *definition.CompiledSchema, slotFunc func(container.DataType,
 				return err
 			}
 		} else {
-			if err := emitObject(cs, slotFunc, entries[i:j], joinPrefix(prefix, seg), buf, skip); err != nil {
+			childPrefix := joinPrefix(prefix, seg)
+			// Entries must live under the prefix used to name them. If they do
+			// not, the next call cannot shorten their names and the recursion
+			// would grow prefix forever (e.g. "a.b" emitted under prefix "c"
+			// becomes "c.a.b", then "c.a.a.b", ...). Fail instead of OOM-ing.
+			if !strings.HasPrefix(entries[i].name, childPrefix+".") {
+				return fmt.Errorf("json: serialize: field %q cannot be nested under prefix %q", entries[i].name, childPrefix)
+			}
+			if err := emitObject(cs, slotFunc, entries[i:j], childPrefix, buf, skip); err != nil {
 				return err
 			}
 		}
@@ -517,13 +525,11 @@ func writeObjectAt(cs *definition.CompiledSchema, doc *container.DataContainer, 
 
 	var slotFunc func(container.DataType, ...int) unsafe.Pointer
 
-	slot := cs.Schemas[schemaIdx]
-
 	_, err := doc.Walk(func(positions map[int64]int32, walkSlot func(container.DataType, ...int) unsafe.Pointer) (any, error) {
 		slotFunc = walkSlot
 		for k, idx := range positions {
 			key := container.DataContainerKey(k)
-			name := localSlotFieldName(cs, slot, key)
+			name := localSlotFieldPath(cs, schemaIdx, key)
 			if name == "" {
 				name = nameFor(cs, key)
 			}
@@ -544,7 +550,11 @@ func writeObjectAt(cs *definition.CompiledSchema, doc *container.DataContainer, 
 	}
 
 	sortEntries(entries)
-	if err := emitObject(cs, slotFunc, entries, prefix, buf, skip); err != nil {
+	// Entries are named relative to the element's own schema slot, so emit
+	// them in that local namespace (empty prefix). Using the array field's
+	// document prefix here leaves dotted nested names (e.g. "duration.start")
+	// unrecognisable to relName, which then recurses forever.
+	if err := emitObject(cs, slotFunc, entries, "", buf, skip); err != nil {
 		resetAndRecycleEntries(entriesPtr, entries)
 		return err
 	}
@@ -553,16 +563,48 @@ func writeObjectAt(cs *definition.CompiledSchema, doc *container.DataContainer, 
 	return nil
 }
 
-// localSlotFieldName returns the bare field name of the slot field whose
-// descriptor matches key's, or "" when the key belongs to no field of the
-// slot. Allocation-free: descriptor words compare directly.
-func localSlotFieldName(cs *definition.CompiledSchema, slot definition.SchemaSlot, key container.DataContainerKey) string {
+// localSlotFieldPath returns key's dotted field path relative to the schema
+// slot schemaIdx (e.g. "duration.start" for a nested object member inside an
+// array element), or "" when the key belongs to no field reachable from that
+// slot. Nested members are flattened into the element container by the
+// decoder, so descriptor identity is resolved through the child schemas
+// instead of only checking the slot's own fields.
+func localSlotFieldPath(cs *definition.CompiledSchema, schemaIdx uint8, key container.DataContainerKey) string {
+	if int(schemaIdx) >= len(cs.Schemas) {
+		return ""
+	}
 	desc := key.Descriptor()
-	for j := uint16(0); j < slot.FieldCount; j++ {
-		abs := int(slot.FieldStart) + int(j)
-		if uint32(cs.Descriptors[abs]) == desc {
-			return cs.FieldsMeta[abs].Name
+	var walk func(slot uint8, prefix string, visited uint64) (string, bool)
+	walk = func(slot uint8, prefix string, visited uint64) (string, bool) {
+		if int(slot) >= len(cs.Schemas) || visited&(uint64(1)<<slot) != 0 {
+			return "", false
 		}
+		visited |= uint64(1) << slot
+		sl := cs.Schemas[slot]
+		for j := uint16(0); j < sl.FieldCount; j++ {
+			abs := int(sl.FieldStart) + int(j)
+			if abs >= len(cs.Descriptors) || abs >= len(cs.FieldsMeta) {
+				break
+			}
+			fd := cs.Descriptors[abs]
+			name := cs.FieldsMeta[abs].Name
+			path := name
+			if prefix != "" {
+				path = prefix + "." + name
+			}
+			if uint32(fd) == desc {
+				return path, true
+			}
+			if child := fd.ChildSchemaIdx(); child != definition.FdNoChild && !fd.Recursive() {
+				if p, ok := walk(child, path, visited); ok {
+					return p, true
+				}
+			}
+		}
+		return "", false
+	}
+	if path, ok := walk(schemaIdx, "", 0); ok {
+		return path
 	}
 	return ""
 }

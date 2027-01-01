@@ -439,6 +439,115 @@ func TestSerializeJSON_RoundTrip(t *testing.T) {
 	}
 }
 
+// arrayNestedObjectSchema wraps an array-of-objects field inside a root object.
+// Each element has a direct scalar and a nested object member (duration.start).
+const arrayNestedObjectSchema = `{
+  "version": "1.0.0",
+  "name": "array_nested_object",
+  "fields": {
+    "payload": { "name": "payload", "type": "object", "schema": { "id": "payload" } }
+  },
+  "schemas": {
+    "payload": {
+      "name": "payload",
+      "fields": {
+        "affiliations": { "name": "affiliations", "type": "array", "schema": { "id": "affiliation" } }
+      }
+    },
+    "affiliation": {
+      "name": "affiliation",
+      "fields": {
+        "organization": { "name": "organization", "type": "string" },
+        "duration": { "name": "duration", "type": "object", "schema": { "id": "duration" } }
+      }
+    },
+    "duration": {
+      "name": "duration",
+      "fields": {
+        "start": { "name": "start", "type": "string" }
+      }
+    }
+  }
+}`
+
+// TestSerializeJSON_NestedObjectInArrayElement reproduces the v8.13.0 OOM:
+// an array element's nested object member was named through the root address
+// map while the array field used its local path, producing a prefix mismatch
+// that sent emitObject into unbounded prefix-growing recursion. Serializing
+// must terminate and keep the nested object nested inside its element.
+func TestSerializeJSON_NestedObjectInArrayElement(t *testing.T) {
+	cs, err := compileSchema(t, []byte(arrayNestedObjectSchema))
+	require.NoError(t, err)
+
+	doc, err := DecodeJSON(cs, []byte(`{"payload":{"affiliations":[{"organization":"Org","duration":{"start":"2020-01"}}]}}`))
+	require.NoError(t, err)
+
+	got, err := SerializeJSON(cs, doc)
+	require.NoError(t, err)
+
+	var m map[string]any
+	require.NoError(t, json.Unmarshal(got, &m))
+	payload, ok := m["payload"].(map[string]any)
+	require.True(t, ok, "payload shape: %T", m["payload"])
+	affiliations, ok := payload["affiliations"].([]any)
+	require.True(t, ok)
+	require.Len(t, affiliations, 1)
+	first, ok := affiliations[0].(map[string]any)
+	require.True(t, ok, "affiliation shape: %T", affiliations[0])
+	assert.Equal(t, "Org", first["organization"])
+	duration, ok := first["duration"].(map[string]any)
+	require.True(t, ok, "duration shape: %T", first["duration"])
+	assert.Equal(t, "2020-01", duration["start"])
+	assert.NotContains(t, first, "payload.affiliations.duration.start")
+
+	// Canonical serialization (the hash input path) must terminate too.
+	canonical, err := SerializeJSONCanonical(cs, doc, nil)
+	require.NoError(t, err)
+	var cm map[string]any
+	require.NoError(t, json.Unmarshal(canonical, &cm))
+	cp := cm["payload"].(map[string]any)
+	ca := cp["affiliations"].([]any)[0].(map[string]any)
+	assert.Equal(t, map[string]any{"start": "2020-01"}, ca["duration"])
+
+	// Round-trip preserves the container's stored field values.
+	re, err := DecodeJSON(cs, got)
+	require.NoError(t, err)
+	want, err := Dump(cs, doc)
+	require.NoError(t, err)
+	gotDump, err := Dump(cs, re)
+	require.NoError(t, err)
+	assert.Equal(t, want, gotDump)
+}
+
+// TestMarshal_ArrayElementEmitsLocalFieldNames pins writeObjectAt's naming:
+// serializing a single array-of-object element (the nested-container path used
+// by views) emits only that element's local fields, with nested object members
+// nested locally rather than wrapped in the root-qualified path.
+func TestMarshal_ArrayElementEmitsLocalFieldNames(t *testing.T) {
+	cs, err := compileSchema(t, []byte(arrayNestedObjectSchema))
+	require.NoError(t, err)
+
+	doc, err := DecodeJSON(cs, []byte(`{"payload":{"affiliations":[{"organization":"Org","duration":{"start":"2020-01"}}]}}`))
+	require.NoError(t, err)
+
+	key, _, err := keyForPath(cs, "payload.affiliations")
+	require.NoError(t, err)
+	children, ok, err := doc.GetArrayObject(key)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, children, 1)
+
+	got, err := Marshal(children[0])
+	require.NoError(t, err)
+
+	var m map[string]any
+	require.NoError(t, json.Unmarshal(got, &m))
+	assert.Equal(t, "Org", m["organization"])
+	assert.Equal(t, map[string]any{"start": "2020-01"}, m["duration"])
+	assert.NotContains(t, m, "payload")
+	assert.NotContains(t, m, "payload.affiliations.duration.start")
+}
+
 // TestBytesRoundTrip pins the bytes transport contract: bytes fields serialize
 // to a base64 string and decode back to the exact raw payload, never the
 // base64 string's own bytes (double encoding) and never a Go `%v` stringification.
