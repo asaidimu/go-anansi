@@ -284,3 +284,51 @@ func (cs *CompiledSchema) joinPath(path ResolvedPath) string {
 func (cs *CompiledSchema) FieldPath(fd FieldDescriptor) string {
 	return cs.PathString(ResolvedPath{NewResolvedStep(fd.SchemaIdx(), fd.FieldIdx())})
 }
+
+// QualifiedFieldPath renders a field descriptor's path from the schema root.
+// Non-terminal values (records, array-of-object fields, unions) are stored
+// under internal keys whose descriptor identifies the declaring schema slot,
+// not only the field's local name. Resolve that descriptor through the schema
+// graph so nested containers keep their fully-qualified path. Falls back to the
+// local FieldPath when the descriptor is not reachable from the root.
+func (cs *CompiledSchema) QualifiedFieldPath(fd FieldDescriptor) string {
+	if cs == nil || len(cs.Schemas) == 0 || len(cs.Descriptors) == 0 {
+		return ""
+	}
+	visiting := make(map[uint8]bool, 8)
+	var walk func(slot uint8, prefix string) (string, bool)
+	walk = func(slot uint8, prefix string) (string, bool) {
+		if int(slot) >= len(cs.Schemas) || visiting[slot] {
+			return "", false
+		}
+		visiting[slot] = true
+		defer delete(visiting, slot)
+
+		sl := cs.Schemas[slot]
+		for j := uint16(0); j < sl.FieldCount; j++ {
+			abs := int(sl.FieldStart) + int(j)
+			if abs >= len(cs.Descriptors) || abs >= len(cs.FieldsMeta) {
+				break
+			}
+			desc := cs.Descriptors[abs]
+			name := cs.FieldsMeta[abs].Name
+			path := name
+			if prefix != "" {
+				path = prefix + "." + name
+			}
+			if desc == fd {
+				return path, true
+			}
+			if child := desc.ChildSchemaIdx(); child != FdNoChild && !desc.Recursive() {
+				if found, ok := walk(child, path); ok {
+					return found, true
+				}
+			}
+		}
+		return "", false
+	}
+	if path, ok := walk(0, ""); ok {
+		return path
+	}
+	return cs.FieldPath(fd)
+}
